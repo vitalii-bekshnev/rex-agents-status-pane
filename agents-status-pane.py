@@ -338,13 +338,19 @@ def agent_from_records(records):
     return None
 
 
-def window_tab_title(window, block):
-    label = sanitize(window.get("label"))
-    if label and not GENERIC_WINDOW_LABEL.match(label):
-        return label
+def window_tab_title(window, block, rec=None):
+    # An agent sets the terminal title to its session name/topic. Prefer that
+    # over a Rex window label (including auto-generated names like "tab-205a")
+    # so agent rows always show what the agent is working on.
     title = sanitize(block.get("terminal_title"))
     if title:
         return title
+    record_title = sanitize((rec or {}).get("title"))
+    if record_title:
+        return record_title
+    label = sanitize(window.get("label"))
+    if label and not GENERIC_WINDOW_LABEL.match(label):
+        return label
     if label:
         return label
     return "tab %s" % (window.get("index") or "?")
@@ -384,7 +390,7 @@ def analyze_block(session, window, block, machine, session_index=0):
     record_title = sanitize(rec.get("title"))
 
     session_label = sanitize(session.get("label")) or session.get("session_id", "")
-    tab = window_tab_title(window, block)
+    tab = window_tab_title(window, block, rec)
     display_session = session_label or "session"
     return {
         "key": "%s|%s|%s" % (session.get("session_id"), window.get("window_id"), block.get("block_id")),

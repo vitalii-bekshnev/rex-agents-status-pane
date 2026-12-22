@@ -38,8 +38,10 @@ the dashboard retries.
 - Sections by session by default, in Rex tab order. When agents run on more than one machine, each session
   is also grouped by machine. Use `group_by = "status"` for status sections or
   `group_by = "machine"` for machine sections.
-- Shows session name, tab name (window label or terminal title), and status
-  details for the selected agent. The row pointer tracks the agent in the same
+- Shows session name, tab name, and status details for the selected agent. The
+  tab name comes from the agent's terminal title (its current session name or
+  task) when an agent is running, falling back to the agent status title and
+  then the Rex window label. The row pointer tracks the agent in the same
   tab as the dashboard pane: it resets when that tab/window gains focus, after
   opening an agent, and after creating a session or tab. Tabs with no agent
   show no pointer rather than pointing at another tab.
