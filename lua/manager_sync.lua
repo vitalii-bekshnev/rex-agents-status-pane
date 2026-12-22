@@ -5,6 +5,23 @@ if all == nil then
   error(err or "session.attach_all failed", 0)
 end
 
+local function collect_rects(node, out)
+  if type(node) ~= "table" then
+    return
+  end
+  if node.block_id ~= nil and type(node.rect) == "table" then
+    out[node.block_id] = node.rect
+  end
+  if type(node.split) == "table" then
+    collect_rects(node.split.before, out)
+    collect_rects(node.split.after, out)
+  end
+  if node.before ~= nil or node.after ~= nil then
+    collect_rects(node.before, out)
+    collect_rects(node.after, out)
+  end
+end
+
 local out = {}
 for _, session in ipairs(all.sessions or {}) do
   local view = rex.call("session.view", { session_id = session.session_id })
@@ -12,10 +29,15 @@ for _, session in ipairs(all.sessions or {}) do
     local windows = {}
     for _, window in ipairs(view.windows or {}) do
       local anchor_id = nil
+      local rects = {}
       for _, layer in ipairs(window.layers or {}) do
         if layer.kind == "tiled" then
           local layout = layer.layout or {}
-          anchor_id = layout.split_id or layout.block_id
+          local split = layout.split
+          anchor_id = (type(split) == "table" and split.split_id)
+            or layout.split_id
+            or layout.block_id
+          collect_rects(layout, rects)
           if anchor_id ~= nil then
             break
           end
@@ -28,6 +50,7 @@ for _, session in ipairs(all.sessions or {}) do
             table.insert(blocks, {
               block_id = block.block_id,
               label = block.label,
+              rect = rects[block.block_id],
             })
           end
         end

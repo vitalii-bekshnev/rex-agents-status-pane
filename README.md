@@ -44,7 +44,9 @@ No dependencies beyond `python3` and the `rex` CLI.
 - Pin with <kbd>p</kbd> to show the dashboard in every session and every tab.
   Each tab gets its own persistent pane at the configured side and ratio;
   switching tabs or sessions does not move panes or resize existing splits, and
-  new sessions/tabs get one automatically. Switching tabs focuses the tab's
+  new sessions/tabs get one automatically. Resizing the pinned pane in any tab
+  updates every other tab/session to the same size and saves that width; new
+  tabs reuse it. Switching tabs focuses the tab's
   terminal content automatically; the pinned pane only takes focus when you
   click it. Creating a session or tab through the panel opens and focuses the new
   session/tab immediately. <kbd>p</kbd> again unpins (closes the other copies and
@@ -84,11 +86,14 @@ already open in that window.
 Press <kbd>p</kbd> in the dashboard to pin it. The current pane is marked pinned
 and copies are added to every tab of every session; a small background manager
 keeps one pinned pane in each tab (including newly created sessions and tabs).
-Pinned panes split the window root layout at the configured fraction, so every
-pane gets the same fixed width even in tabs that already contain multiple
-splits. They are placed once and are never moved on tab or session switches, so
-switching tabs does not make the pane disappear/reappear or resize existing
-panes. The manager keeps terminal content focused on tab switches and after
+ Pinned panes split the window root layout at the configured fraction, so every
+ pane gets the same fixed width even in tabs that already contain multiple
+ splits. The manager synchronizes their width across every tab and session: drag
+ the divider on any pinned pane and the same ratio is applied to all other tabs
+ and saved in the pin state, so switching tabs never changes the pane width.
+ They are placed once and are never moved on tab or session switches, so
+ switching tabs does not make the pane disappear/reappear or resize existing
+ panes. The manager keeps terminal content focused on tab switches and after
 opening an agent or empty tab, never leaving focus stuck in the pinned panel.
 Pinned panes use terminal focus reporting (`CSI ?1004`) to reset their row
 pointer to the agent in their own tab whenever that tab gains focus. Press

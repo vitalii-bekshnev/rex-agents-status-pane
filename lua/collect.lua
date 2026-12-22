@@ -61,7 +61,10 @@ for _, session in ipairs(all.sessions or {}) do
       for _, layer in ipairs(window.layers or {}) do
         if layer.kind == "tiled" then
           local layout = layer.layout or {}
-          anchor_id = layout.split_id or layout.block_id
+          local split = layout.split
+          anchor_id = (type(split) == "table" and split.split_id)
+            or layout.split_id
+            or layout.block_id
           if anchor_id ~= nil then
             break
           end

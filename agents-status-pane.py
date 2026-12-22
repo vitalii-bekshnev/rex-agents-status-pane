@@ -639,6 +639,71 @@ def pinned_block_label(launch):
     return label + PINNED_LABEL_SUFFIX
 
 
+def pin_ratio_from_state(state, fallback=0.34):
+    launch = state.get("launch") or {}
+    value = state.get("ratio", launch.get("ratio", fallback))
+    try:
+        ratio = float(value)
+    except (TypeError, ValueError):
+        ratio = float(fallback)
+    return max(0.1, min(0.9, ratio))
+
+
+def find_block_rect(node, block_id):
+    if not isinstance(node, dict):
+        return None
+    if node.get("block_id") == block_id:
+        rect = node.get("rect")
+        if isinstance(rect, list) and len(rect) >= 3:
+            return rect
+        return None
+    split = node.get("split")
+    if isinstance(split, dict):
+        for key in ("before", "after"):
+            rect = find_block_rect(split.get(key), block_id)
+            if rect is not None:
+                return rect
+    for key in ("before", "after"):
+        rect = find_block_rect(node.get(key), block_id)
+        if rect is not None:
+            return rect
+    return None
+
+
+def window_block_rect(window, block_id):
+    if not block_id:
+        return None
+    for layer in window.get("layers") or []:
+        if layer.get("kind") != "tiled":
+            continue
+        rect = find_block_rect(layer.get("layout") or {}, block_id)
+        if rect is not None:
+            return rect
+    return None
+
+
+def update_pin_ratio(panel_ratio, path=None):
+    try:
+        ratio = float(panel_ratio)
+    except (TypeError, ValueError):
+        return
+    ratio = max(0.1, min(0.9, ratio))
+    state = read_pin_state(path)
+    if not state.get("pinned"):
+        return
+    current = pin_ratio_from_state(state, ratio)
+    if abs(current - ratio) < 0.005:
+        return
+    rounded = round(ratio, 4)
+    state["ratio"] = rounded
+    launch = state.get("launch")
+    if isinstance(launch, dict):
+        launch["ratio"] = rounded
+        state["launch"] = launch
+    state["updated"] = time.time()
+    write_pin_state(state, path)
+
+
 def launch_command(launch):
     python = launch.get("python") or sys.executable or "python3"
     script = launch.get("script") or os.path.abspath(__file__)
@@ -677,7 +742,12 @@ def window_root_anchor(window):
         if layer.get("kind") != "tiled":
             continue
         layout = layer.get("layout") or {}
-        anchor_id = layout.get("split_id") or layout.get("block_id")
+        split = layout.get("split")
+        anchor_id = (
+            split.get("split_id")
+            if isinstance(split, dict)
+            else None
+        ) or layout.get("split_id") or layout.get("block_id")
         if anchor_id:
             return anchor_id
     block = find_anchor_block(window)
@@ -737,7 +807,71 @@ def block_is_pinned(block, pinned_label):
     return label == pinned_label or label.endswith(":pinned")
 
 
-def sync_pinned_view(rex, session_id, view, launch, active_seen=None, focus_memory=None):
+def window_pinned_ratio(window, pinned_label):
+    pinned_block = None
+    for _, block in iter_window_blocks({"windows": [window]}):
+        if block.get("block_id") and block_is_pinned(block, pinned_label):
+            pinned_block = block
+            break
+    if pinned_block is None:
+        return None
+    rect = pinned_block.get("rect")
+    if not (isinstance(rect, list) and len(rect) >= 3):
+        rect = window_block_rect(window, pinned_block.get("block_id"))
+    if isinstance(rect, list) and len(rect) >= 3:
+        try:
+            return float(rect[2])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def resize_pinned_in_window(rex, session_id, window, blocks, pinned_label, launch, ratio):
+    pinned_block = None
+    other_block = None
+    for block in blocks:
+        block_id = block.get("block_id")
+        if not block_id:
+            continue
+        if block_is_pinned(block, pinned_label):
+            if pinned_block is None:
+                pinned_block = block
+        elif other_block is None:
+            other_block = block
+    if pinned_block is None or other_block is None:
+        return
+    side = launch.get("side", "before")
+    if side != "after":
+        before_id = pinned_block["block_id"]
+        after_id = other_block["block_id"]
+        split_ratio = ratio
+    else:
+        before_id = other_block["block_id"]
+        after_id = pinned_block["block_id"]
+        split_ratio = 1.0 - ratio
+    rex.call(
+        session_id,
+        "session.resize_pane",
+        {
+            "session_id": session_id,
+            "direction": "horizontal",
+            "before_block_id": before_id,
+            "after_block_id": after_id,
+            "ratio": max(0.01, min(0.99, split_ratio)),
+        },
+    )
+
+
+def sync_pinned_view(
+    rex,
+    session_id,
+    view,
+    launch,
+    active_seen=None,
+    focus_memory=None,
+    mismatch_since=None,
+    force_resize=False,
+):
     active_id = view.get("active_window_id")
     if active_seen is not None:
         previous = active_seen.get(session_id)
@@ -748,7 +882,10 @@ def sync_pinned_view(rex, session_id, view, launch, active_seen=None, focus_memo
     active_changed = previous is not None and previous != active_id
     if focus_memory is None:
         focus_memory = {}
+    if mismatch_since is None:
+        mismatch_since = {}
     pinned_label = pinned_block_label(launch)
+    target_ratio = pin_ratio_from_state({"launch": launch})
 
     for window in view.get("windows") or []:
         window_id = window.get("window_id")
@@ -769,6 +906,38 @@ def sync_pinned_view(rex, session_id, view, launch, active_seen=None, focus_memo
         if focus and focus in non_pinned:
             focus_memory[mem_key] = focus
         ensure_pinned_in_window(rex, session_id, window, launch)
+
+        pinned_block = next(
+            (block for block in blocks if block_is_pinned(block, pinned_label)),
+            None,
+        )
+        if pinned_block is not None and non_pinned:
+            ratio_key = (session_id, window_id)
+            rect = pinned_block.get("rect")
+            if not (isinstance(rect, list) and len(rect) >= 3):
+                rect = window_block_rect(window, pinned_block.get("block_id"))
+            width = float(rect[2]) if isinstance(rect, list) and len(rect) >= 3 else None
+            if width is not None:
+                if abs(width - target_ratio) > 0.005:
+                    now = time.monotonic()
+                    since = mismatch_since.get(ratio_key)
+                    if since is None:
+                        ratio_key_since = now
+                        mismatch_since[ratio_key] = ratio_key_since
+                    if force_resize or (since is not None and now - since >= 0.8):
+                        resize_pinned_in_window(
+                            rex,
+                            session_id,
+                            window,
+                            blocks,
+                            pinned_label,
+                            launch,
+                            target_ratio,
+                        )
+                        mismatch_since.pop(ratio_key, None)
+                else:
+                    mismatch_since.pop(ratio_key, None)
+
         if window_id != active_id:
             continue
         should_focus = first_seen or active_changed
@@ -787,26 +956,101 @@ def sync_pinned_view(rex, session_id, view, launch, active_seen=None, focus_memo
             )
 
 
-def sync_pinned_session(rex, session_id, launch, active_seen=None, focus_memory=None):
+def sync_pinned_session(
+    rex,
+    session_id,
+    launch,
+    active_seen=None,
+    focus_memory=None,
+    mismatch_since=None,
+    force_resize=False,
+):
     view, err = rex.session_view(session_id)
     if view is None:
         return
-    sync_pinned_view(rex, session_id, view, launch, active_seen, focus_memory)
+    sync_pinned_view(
+        rex,
+        session_id,
+        view,
+        launch,
+        active_seen,
+        focus_memory,
+        mismatch_since,
+        force_resize,
+    )
 
 
-def sync_all_pinned(rex, launch, active_seen=None, sync_script=None, focus_memory=None):
+def sync_all_pinned(
+    rex,
+    launch,
+    active_seen=None,
+    sync_script=None,
+    focus_memory=None,
+    mismatch_since=None,
+    force_resize=False,
+    state_path=None,
+    ratio_tracker=None,
+):
     snapshot = None
     if sync_script:
         snapshot, err = rex.json_call(["do", sync_script], timeout=8.0)
         if not isinstance(snapshot, list):
             snapshot = None
     if snapshot is not None:
+        if ratio_tracker is not None:
+            pinned_label = pinned_block_label(launch)
+            canonical = pin_ratio_from_state({"launch": launch})
+            ratios = {}
+            for view in snapshot:
+                session_id = view.get("session_id")
+                if not session_id:
+                    continue
+                for window in view.get("windows") or []:
+                    window_id = window.get("window_id")
+                    if not window_id:
+                        continue
+                    ratio = window_pinned_ratio(window, pinned_label)
+                    if ratio is not None:
+                        ratios[(session_id, window_id)] = ratio
+            previous = ratio_tracker.setdefault("prev", {})
+            changed = []
+            for key, ratio in ratios.items():
+                old = previous.get(key)
+                if (
+                    old is not None
+                    and abs(old - canonical) <= 0.005
+                    and abs(ratio - canonical) > 0.008
+                ):
+                    changed.append((key, ratio))
+            if len(changed) == 1:
+                changed_key, changed_ratio = changed[0]
+                others_ok = all(
+                    key == changed_key or abs(ratio - canonical) <= 0.008
+                    for key, ratio in ratios.items()
+                )
+                if others_ok:
+                    new_ratio = max(0.1, min(0.9, round(changed_ratio, 4)))
+                    if abs(new_ratio - canonical) > 0.005:
+                        launch["ratio"] = new_ratio
+                        if state_path:
+                            update_pin_ratio(new_ratio, state_path)
+                        force_resize = True
+            previous.update(ratios)
         for view in snapshot:
             session_id = view.get("session_id")
             if not session_id:
                 continue
             try:
-                sync_pinned_view(rex, session_id, view, launch, active_seen, focus_memory)
+                sync_pinned_view(
+                    rex,
+                    session_id,
+                    view,
+                    launch,
+                    active_seen,
+                    focus_memory,
+                    mismatch_since,
+                    force_resize,
+                )
             except Exception:
                 continue
         return
@@ -818,7 +1062,15 @@ def sync_all_pinned(rex, launch, active_seen=None, sync_script=None, focus_memor
         if not session_id:
             continue
         try:
-            sync_pinned_session(rex, session_id, launch, active_seen, focus_memory)
+            sync_pinned_session(
+                rex,
+                session_id,
+                launch,
+                active_seen,
+                focus_memory,
+                mismatch_since,
+                force_resize,
+            )
         except Exception:
             continue
 
@@ -865,10 +1117,13 @@ def run_pin_manager(args):
             return 0
     active_seen = {}
     focus_memory = {}
+    mismatch_since = {}
+    ratio_tracker = {}
+    last_ratio = None
     try:
         while True:
             state = read_pin_state(state_path)
-            launch = state.get("launch") or {}
+            launch = dict(state.get("launch") or {})
             rex = RexClient(launch.get("rex") or args.rex)
             if not state.get("pinned"):
                 try:
@@ -877,8 +1132,22 @@ def run_pin_manager(args):
                     pass
                 return 0
             if launch:
+                target_ratio = pin_ratio_from_state(state, launch.get("ratio", args.ratio))
+                launch["ratio"] = target_ratio
+                ratio_changed = last_ratio is not None and abs(target_ratio - last_ratio) > 0.001
+                last_ratio = target_ratio
                 try:
-                    sync_all_pinned(rex, launch, active_seen, sync_script, focus_memory)
+                    sync_all_pinned(
+                        rex,
+                        launch,
+                        active_seen,
+                        sync_script,
+                        focus_memory,
+                        mismatch_since,
+                        ratio_changed,
+                        state_path,
+                        ratio_tracker,
+                    )
                 except Exception:
                     pass
             time.sleep(0.15)
@@ -1655,10 +1924,12 @@ class Dashboard:
 
     def toggle_pin(self):
         state = read_pin_state(self.pin_path)
+        canonical_ratio = pin_ratio_from_state(state, self.args.ratio)
         if state.get("pinned"):
             session_id, block_id = self.detect_context()
             state["pinned"] = False
             state["keep_block_id"] = block_id if block_id and session_id else None
+            state["ratio"] = canonical_ratio
             state["updated"] = time.time()
             write_pin_state(state, self.pin_path)
             self.pinned = False
@@ -1685,13 +1956,14 @@ class Dashboard:
             "group_by": self.group_by,
             "pane_label": self.pane_label,
             "side": self.args.side,
-            "ratio": self.args.ratio,
+            "ratio": canonical_ratio,
             "client": client_id,
             "local_name": self.args.local_name,
             "cwd": os.getcwd(),
         }
         state = {
             "pinned": True,
+            "ratio": canonical_ratio,
             "launch": launch,
             "keep_block_id": None,
             "manager_pid": None,
@@ -1701,6 +1973,25 @@ class Dashboard:
         self.ensure_pin_manager(state)
         self.pinned = True
         self.set_message("Pinned across all sessions", "info", 2.5)
+
+    def sync_ratio_from_pane(self):
+        if (
+            not self.pinned
+            or not self.current_session_id
+            or not self.current_window_id
+            or not self.current_block_id
+        ):
+            return
+        view, err = RexClient(self.rex_path).session_view(self.current_session_id)
+        if view is None:
+            return
+        for window in view.get("windows") or []:
+            if window.get("window_id") != self.current_window_id:
+                continue
+            rect = window_block_rect(window, self.current_block_id)
+            if isinstance(rect, list) and len(rect) >= 3:
+                update_pin_ratio(rect[2], self.pin_path)
+            return
 
     def unpin_for_quit(self):
         state = read_pin_state(self.pin_path)
@@ -2723,6 +3014,7 @@ class Dashboard:
         next_refresh = time.monotonic() + self.interval
         last_frame = None
         last_size = None
+        ratio_sync_due = None
         try:
             tty.setraw(fd)
             while self.running:
@@ -2732,9 +3024,14 @@ class Dashboard:
                 if now >= next_refresh:
                     self.refresh()
                     next_refresh = time.monotonic() + self.interval
+                if ratio_sync_due is not None and now >= ratio_sync_due:
+                    ratio_sync_due = None
+                    self.sync_ratio_from_pane()
                 cols, rows = shutil.get_terminal_size((80, 24))
                 shape = (cols, rows)
                 if shape != last_size:
+                    if last_size is not None and self.pinned:
+                        ratio_sync_due = now + 0.25
                     last_size = shape
                     last_frame = None
                 frame = int(now * 10)
