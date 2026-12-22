@@ -445,11 +445,60 @@ def read_pin_state(path=None):
 def write_pin_state(state, path=None):
     path = path or pin_state_path()
     directory = os.path.dirname(path) or "."
-    os.makedirs(directory, exist_ok=True)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
     tmp = "%s.%d.tmp" % (path, os.getpid())
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(state, fh, indent=2)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
     os.replace(tmp, path)
+
+
+def snapshot_cache_path():
+    override = os.environ.get("REX_AGENTS_STATUS_CACHE")
+    if override:
+        return override
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "state"
+    )
+    return os.path.join(base, "rex-agents-status-pane", "snapshot.json")
+
+
+def read_snapshot_cache(path, max_age):
+    if not path or max_age <= 0:
+        return None
+    try:
+        age = time.time() - os.stat(path).st_mtime
+        if age > max_age:
+            return None
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_snapshot_cache(path, data):
+    if not path:
+        return
+    directory = os.path.dirname(path) or "."
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
 
 
 def process_alive(pid):
@@ -588,79 +637,57 @@ def launch_command(launch):
     return command
 
 
-def sync_pinned_session(rex, session_id, launch):
-    view, err = rex.session_view(session_id)
-    if view is None:
-        return
-    active = active_window_of(view)
-    if active is None:
-        return
+def ensure_pinned_in_window(rex, session_id, window, launch):
     label = pinned_block_label(launch)
     pinned = [
         block
-        for _, block in iter_window_blocks(view)
+        for _, block in iter_window_blocks({"windows": [window]})
         if block.get("label") == label and block.get("block_id")
     ]
-    active_pinned = [
-        block
-        for window, block in iter_window_blocks(view, [active])
-        if block.get("label") == label and block.get("block_id")
-    ]
-    anchor = find_anchor_block(active)
+    if pinned:
+        for block in pinned[1:]:
+            rex.close_block(session_id, block["block_id"])
+        return
+
+    anchor = find_anchor_block(window)
+    if anchor is None:
+        return
     side = launch.get("side", "before")
     if side != "after":
         side = "before"
     ratio = float(launch.get("ratio", 0.34) or 0.34)
     ratio = max(0.1, min(0.9, ratio))
     share = ratio if side == "before" else 1.0 - ratio
-
-    keep = active_pinned[0] if active_pinned else None
-    if keep is None and pinned:
-        keep = pinned[0]
-        if anchor is not None:
-            rex.call(
-                session_id,
-                "session.move_block",
-                {
-                    "session_id": session_id,
-                    "block_id": keep["block_id"],
-                    "anchor_block_id": anchor["block_id"],
-                    "direction": "horizontal",
-                    "side": side,
-                    "ratio": share,
-                },
-            )
-    if keep is None and pinned:
-        keep = pinned[0]
-    if keep is None:
-        if anchor is None:
-            return
-        cwd = launch.get("cwd") or os.path.expanduser("~")
-        layout = {
-            "block": {
-                "flavor": "com.superlogical.terminal.shell",
-                "label": label,
-                "options": {"cwd": cwd, "command": launch_command(launch)},
-            }
+    cwd = launch.get("cwd") or os.path.expanduser("~")
+    layout = {
+        "block": {
+            "flavor": "com.superlogical.terminal.shell",
+            "label": label,
+            "options": {"cwd": cwd, "command": launch_command(launch)},
         }
-        rex.call(
-            session_id,
-            "session.new_split",
-            {
-                "session_id": session_id,
-                "anchor_id": anchor["block_id"],
-                "direction": "horizontal",
-                "side": side,
-                "ratio": share,
-                "focus": False,
-                "layout": layout,
-            },
-        )
-        return
+    }
+    rex.call(
+        session_id,
+        "session.new_split",
+        {
+            "session_id": session_id,
+            "anchor_id": anchor["block_id"],
+            "direction": "horizontal",
+            "side": side,
+            "ratio": share,
+            "focus": False,
+            "layout": layout,
+        },
+    )
 
-    for block in pinned:
-        if block["block_id"] != keep["block_id"]:
-            rex.close_block(session_id, block["block_id"])
+
+def sync_pinned_session(rex, session_id, launch):
+    view, err = rex.session_view(session_id)
+    if view is None:
+        return
+    for window in view.get("windows") or []:
+        if window.get("window_id"):
+            ensure_pinned_in_window(rex, session_id, window, launch)
 
 
 def sync_all_pinned(rex, launch):
@@ -801,7 +828,7 @@ class HostLabels:
         return self.labels.get(host_id) or ("host:" + str(host_id)[:8])
 
 
-def load_raw(rex_path, collector_path, timeout=8.0):
+def load_raw_uncached(rex_path, collector_path, timeout=8.0):
     if not os.path.exists(collector_path):
         raise RuntimeError("collector not found: %s" % collector_path)
     try:
@@ -822,6 +849,47 @@ def load_raw(rex_path, collector_path, timeout=8.0):
         return json.loads(proc.stdout or "{}")
     except ValueError as exc:
         raise RuntimeError("bad collector output: %s" % exc)
+
+
+def load_raw(rex_path, collector_path, timeout=8.0, cache_path=None, max_age=0.0):
+    if cache_path and max_age > 0:
+        cached = read_snapshot_cache(cache_path, max_age)
+        if cached is not None:
+            return cached
+
+        lock_fh = None
+        if fcntl is not None:
+            try:
+                os.makedirs(os.path.dirname(cache_path) or ".", mode=0o700, exist_ok=True)
+                lock_fh = open(cache_path + ".lock", "w")
+                try:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    lock_fh.close()
+                    lock_fh = None
+            except Exception:
+                lock_fh = None
+
+        if lock_fh is None and fcntl is not None:
+            deadline = time.monotonic() + min(1.0, max(0.3, timeout))
+            while time.monotonic() < deadline:
+                time.sleep(0.05)
+                cached = read_snapshot_cache(cache_path, max_age)
+                if cached is not None:
+                    return cached
+
+        try:
+            raw = load_raw_uncached(rex_path, collector_path, timeout=timeout)
+            write_snapshot_cache(cache_path, raw)
+            return raw
+        finally:
+            if lock_fh is not None:
+                try:
+                    lock_fh.close()
+                except Exception:
+                    pass
+
+    return load_raw_uncached(rex_path, collector_path, timeout=timeout)
 
 
 def normalize(raw, host_labels):
@@ -1225,6 +1293,7 @@ class Dashboard:
         self.pane_label = args.pane_label or DEFAULT_PANE_LABEL
         self.pinned_label = self.pane_label + PINNED_LABEL_SUFFIX
         self.pin_path = pin_state_path()
+        self.cache_path = snapshot_cache_path()
         self.pinned = bool(read_pin_state(self.pin_path).get("pinned"))
         self.hover_key = None
         self.current_session_id = None
@@ -1357,7 +1426,12 @@ class Dashboard:
         if self.hover_key and self.hover_key not in self.agent_line_index:
             self.hover_key = None
         try:
-            raw = load_raw(self.rex_path, self.collector_path)
+            raw = load_raw(
+                self.rex_path,
+                self.collector_path,
+                cache_path=self.cache_path,
+                max_age=max(0.2, self.interval * 0.85),
+            )
             agents = normalize(raw, self.host_labels)
             self.refresh_error = None
             self.last_fetch = time.monotonic()

@@ -29,10 +29,11 @@ No dependencies beyond `python3` and the `rex` CLI.
   select, <kbd>Enter</kbd> opens, click opens, hover highlights the row, wheel
   scrolls, <kbd>g</kbd>/<kbd>G</kbd> jumps to top/bottom, <kbd>r</kbd> refreshes,
   <kbd>q</kbd>/<kbd>Esc</kbd> closes.
-- Pin with <kbd>p</kbd> to show the dashboard in every session. The pinned pane
-  stays visible when switching sessions and tabs, and new sessions get one
-  automatically. <kbd>p</kbd> again unpins (closes the other copies and keeps the
-  current pane as a normal dashboard).
+- Pin with <kbd>p</kbd> to show the dashboard in every session and every tab.
+  Each tab gets its own persistent pane at the configured side and ratio;
+  switching tabs or sessions does not move panes or resize existing splits, and
+  new sessions/tabs get one automatically. <kbd>p</kbd> again unpins (closes the
+  other copies and keeps the current pane as a normal dashboard).
 - Refreshes every second; spinner animates locally.
 
 ## Install
@@ -66,10 +67,12 @@ already open in that window.
 ## Pinning across sessions
 
 Press <kbd>p</kbd> in the dashboard to pin it. The current pane is marked pinned
-and copies are added to every session's active tab; a small background manager
-keeps one pinned pane in each session and moves it to the active tab when you
-switch tabs. Press <kbd>p</kbd> again (or quit the pinned pane) to unpin and
-remove the copies.
+and copies are added to every tab of every session; a small background manager
+keeps one pinned pane in each tab (including newly created sessions and tabs).
+Pinned panes are placed once at the configured side and ratio and are never
+moved on tab or session switches, so switching tabs does not make the pane
+disappear/reappear or resize existing panes. Press <kbd>p</kbd> again (or quit
+the pinned pane) to unpin and remove the copies.
 
 The pin state lives in `~/.local/state/rex-agents-status-pane/pin.json` (or
 `$XDG_STATE_HOME/rex-agents-status-pane/pin.json`). Pinned panes use the block
@@ -122,8 +125,9 @@ require("agents-status-pane").setup{
   records, foreground processes, terminal titles, and hosts.
 - `agents-status-pane.py` normalizes agents, groups sections, renders the TUI,
   handles keyboard/mouse input, and asks the Rex app to select a session/tab.
-  Its `--pin-manager` mode maintains pinned panes across sessions using the Rex
-  API and the pin state file.
+  Its `--pin-manager` mode maintains pinned panes across sessions and tabs using
+  the Rex API and the pin state file. Pinned dashboards share one cached
+  collector snapshot so many pinned panes do not multiply collector polling.
 
 Agents are detected from `effective_app`/`app` in program status records
 (`claude-code`, `grok`, `omp`, `codex`, `pi`, plus aliases), then from the
