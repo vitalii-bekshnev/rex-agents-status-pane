@@ -36,6 +36,8 @@ CURSOR_HIDE = "\033[?25l"
 CURSOR_SHOW = "\033[?25h"
 MOUSE_ON = "\033[?1003h\033[?1006h"
 MOUSE_OFF = "\033[?1006l\033[?1003l"
+FOCUS_ON = "\033[?1004h"
+FOCUS_OFF = "\033[?1004l"
 HOVER_BG = "\033[48;5;237m"
 DROP_BG = "\033[48;5;24m"
 DEFAULT_PANE_LABEL = "agents-status-pane"
@@ -730,7 +732,12 @@ def ensure_pinned_in_window(rex, session_id, window, launch):
     return block_id, True
 
 
-def sync_pinned_view(rex, session_id, view, launch, active_seen=None):
+def block_is_pinned(block, pinned_label):
+    label = block.get("label") or ""
+    return label == pinned_label or label.endswith(":pinned")
+
+
+def sync_pinned_view(rex, session_id, view, launch, active_seen=None, focus_memory=None):
     active_id = view.get("active_window_id")
     if active_seen is not None:
         previous = active_seen.get(session_id)
@@ -739,30 +746,55 @@ def sync_pinned_view(rex, session_id, view, launch, active_seen=None):
         previous = active_id
     first_seen = previous is None
     active_changed = previous is not None and previous != active_id
+    if focus_memory is None:
+        focus_memory = {}
+    pinned_label = pinned_block_label(launch)
 
     for window in view.get("windows") or []:
         window_id = window.get("window_id")
         if not window_id:
             continue
-        pinned_id, created = ensure_pinned_in_window(rex, session_id, window, launch)
-        if window_id == active_id and pinned_id:
-            should_focus = first_seen or active_changed or created
-            if should_focus and window.get("focused_block_id") != pinned_id:
-                rex.call(
-                    session_id,
-                    "session.focus_block",
-                    {"session_id": session_id, "block_id": pinned_id},
-                )
+        blocks = [
+            block
+            for _, block in iter_window_blocks({"windows": [window]})
+            if block.get("block_id")
+        ]
+        non_pinned = [
+            block["block_id"]
+            for block in blocks
+            if not block_is_pinned(block, pinned_label)
+        ]
+        focus = window.get("focused_block_id")
+        mem_key = (session_id, window_id)
+        if focus and focus in non_pinned:
+            focus_memory[mem_key] = focus
+        ensure_pinned_in_window(rex, session_id, window, launch)
+        if window_id != active_id:
+            continue
+        should_focus = first_seen or active_changed
+        if not should_focus:
+            continue
+        if focus and focus in non_pinned:
+            continue
+        target = focus_memory.get(mem_key)
+        if target not in non_pinned:
+            target = non_pinned[0] if non_pinned else None
+        if target and focus != target:
+            rex.call(
+                session_id,
+                "session.focus_block",
+                {"session_id": session_id, "block_id": target},
+            )
 
 
-def sync_pinned_session(rex, session_id, launch, active_seen=None):
+def sync_pinned_session(rex, session_id, launch, active_seen=None, focus_memory=None):
     view, err = rex.session_view(session_id)
     if view is None:
         return
-    sync_pinned_view(rex, session_id, view, launch, active_seen)
+    sync_pinned_view(rex, session_id, view, launch, active_seen, focus_memory)
 
 
-def sync_all_pinned(rex, launch, active_seen=None, sync_script=None):
+def sync_all_pinned(rex, launch, active_seen=None, sync_script=None, focus_memory=None):
     snapshot = None
     if sync_script:
         snapshot, err = rex.json_call(["do", sync_script], timeout=8.0)
@@ -774,7 +806,7 @@ def sync_all_pinned(rex, launch, active_seen=None, sync_script=None):
             if not session_id:
                 continue
             try:
-                sync_pinned_view(rex, session_id, view, launch, active_seen)
+                sync_pinned_view(rex, session_id, view, launch, active_seen, focus_memory)
             except Exception:
                 continue
         return
@@ -786,7 +818,7 @@ def sync_all_pinned(rex, launch, active_seen=None, sync_script=None):
         if not session_id:
             continue
         try:
-            sync_pinned_session(rex, session_id, launch, active_seen)
+            sync_pinned_session(rex, session_id, launch, active_seen, focus_memory)
         except Exception:
             continue
 
@@ -832,6 +864,7 @@ def run_pin_manager(args):
             lock_fh.close()
             return 0
     active_seen = {}
+    focus_memory = {}
     try:
         while True:
             state = read_pin_state(state_path)
@@ -845,7 +878,7 @@ def run_pin_manager(args):
                 return 0
             if launch:
                 try:
-                    sync_all_pinned(rex, launch, active_seen, sync_script)
+                    sync_all_pinned(rex, launch, active_seen, sync_script, focus_memory)
                 except Exception:
                     pass
             time.sleep(0.15)
@@ -1349,7 +1382,31 @@ class SessionOpener:
             return "Enable Remote Control in Rex.app (Settings > General) to jump between sessions"
         return err
 
+    def focus_window_main(self, session_id, window_id):
+        if not session_id or not window_id:
+            return "missing session or window"
+        rex = RexClient(self.rex_path)
+        view, err = rex.session_view(session_id)
+        if view is None:
+            return err or "could not inspect session"
+        for window in view.get("windows") or []:
+            if window.get("window_id") != window_id:
+                continue
+            for _, block in iter_window_blocks(view, [window]):
+                label = block.get("label") or ""
+                if label.endswith(":pinned"):
+                    continue
+                if block.get("block_id"):
+                    return self.focus_block(session_id, block["block_id"])
+            return None
+        return "window not found"
+
     def open_window(self, session_id, window_id):
+        if not session_id or not window_id:
+            return "missing session or window"
+        focus_error = self.focus_window_main(session_id, window_id)
+        if focus_error:
+            return focus_error
         return self.select_window(session_id, window_id)
 
     def open_agent(self, agent):
@@ -1414,6 +1471,12 @@ class InputParser:
                     seq = self.buf[2 : final + 1].decode("ascii", "ignore")
                     self.buf = self.buf[final + 1 :]
                     self.esc_since = None
+                    if seq == "I":
+                        events.append(("focus", True))
+                        continue
+                    if seq == "O":
+                        events.append(("focus", False))
+                        continue
                     decoded = self.decode_csi(seq)
                     if decoded:
                         events.append(decoded)
@@ -1700,6 +1763,9 @@ class Dashboard:
             elif preferred is not None:
                 self.selected_key = preferred
                 self.need_ensure_visible = True
+            elif self.current_window_id:
+                self.selected_key = None
+                self.scroll = 0
             else:
                 idx = max(
                     0,
@@ -1721,6 +1787,20 @@ class Dashboard:
                 continue
             return agent.get("key")
         return None
+
+    def reset_selection_to_current_window(self):
+        if not self.current_window_id:
+            return False
+        preferred = self.current_window_agent_key()
+        if preferred is None:
+            if self.selected_key is not None:
+                self.selected_key = None
+                self.scroll = 0
+            return False
+        if self.selected_key != preferred:
+            self.selected_key = preferred
+            self.need_ensure_visible = True
+        return True
 
     def selected_index(self):
         if not self.selected_key:
@@ -1754,34 +1834,11 @@ class Dashboard:
         self.selected_key = self.ordered_agents[idx]["key"]
         self.need_ensure_visible = True
 
-    def focus_pinned_in_window(self, session_id, window_id):
-        if not self.pinned or not session_id or not window_id:
-            return False
-        rex = RexClient(self.rex_path)
-        view, err = rex.session_view(session_id)
-        if view is None:
-            return False
-        for window in view.get("windows") or []:
-            if window.get("window_id") != window_id:
-                continue
-            for _, block in iter_window_blocks(view, [window]):
-                if block.get("label") == self.pinned_label and block.get("block_id"):
-                    rex.call(
-                        session_id,
-                        "session.focus_block",
-                        {"session_id": session_id, "block_id": block["block_id"]},
-                    )
-                    return True
-        return False
-
     def open_selected(self):
         agent = self.selected_agent()
         if not agent:
             return
-        if self.focus_pinned_in_window(agent.get("session_id"), agent.get("window_id")):
-            error = self.opener.select_window(agent.get("session_id"), agent.get("window_id"))
-        else:
-            error = self.opener.open_agent(agent)
+        error = self.opener.open_agent(agent)
         if error:
             self.set_message(error, "error", seconds=7.0)
         else:
@@ -1790,6 +1847,7 @@ class Dashboard:
                 "info",
                 seconds=2.0,
             )
+            self.reset_selection_to_current_window()
 
     def line_at_y(self, y):
         idx = self.scroll + (y - 3)
@@ -1802,6 +1860,10 @@ class Dashboard:
         if kind == "mouse":
             _, button, x, y, final = event
             self.handle_mouse(button, x, y, final)
+            return
+        if kind == "focus":
+            if event[1]:
+                self.reset_selection_to_current_window()
             return
         if kind != "key":
             return
@@ -2026,10 +2088,7 @@ class Dashboard:
             self.need_ensure_visible = False
             self.open_selected()
         elif kind == "empty_window":
-            if self.focus_pinned_in_window(line.get("session_id"), line.get("window_id")):
-                error = self.opener.select_window(line.get("session_id"), line.get("window_id"))
-            else:
-                error = self.opener.open_window(line.get("session_id"), line.get("window_id"))
+            error = self.opener.open_window(line.get("session_id"), line.get("window_id"))
             if error:
                 self.set_message(error, "error", 7.0)
             else:
@@ -2038,6 +2097,7 @@ class Dashboard:
                     "info",
                     2.0,
                 )
+                self.reset_selection_to_current_window()
 
     def open_context_menu(self, x, y):
         idx, line = self.line_at_y(y)
@@ -2158,6 +2218,7 @@ class Dashboard:
         else:
             self.set_message(ok_message, "info", 2.5)
             self.refresh()
+            self.reset_selection_to_current_window()
 
     def create_session(self, name):
         rex = RexClient(self.rex_path)
@@ -2169,6 +2230,22 @@ class Dashboard:
             return "rex new failed"
         if proc.returncode != 0:
             return clean_error(proc.stderr or proc.stdout)
+        try:
+            data = json.loads(proc.stdout or "{}")
+        except Exception:
+            data = {}
+        session_id = data.get("session_id")
+        first = (data.get("initial_windows") or [{}])[0]
+        window_id = first.get("window_id")
+        blocks = first.get("block_ids") or []
+        if session_id and blocks:
+            focus_error = self.opener.focus_block(session_id, blocks[0])
+            if focus_error:
+                return focus_error
+        if session_id and window_id:
+            select_error = self.opener.select_window(session_id, window_id)
+            if select_error:
+                return select_error
         return None
 
     def create_tab(self, session_id, name):
@@ -2182,7 +2259,6 @@ class Dashboard:
                 name,
                 "-s",
                 session_id,
-                "--focus=false",
                 "-c",
                 os.getcwd(),
                 "--json",
@@ -2193,6 +2269,20 @@ class Dashboard:
             return "rex window new failed"
         if proc.returncode != 0:
             return clean_error(proc.stderr or proc.stdout)
+        try:
+            data = json.loads(proc.stdout or "{}")
+        except Exception:
+            data = {}
+        window_id = data.get("window_id")
+        blocks = data.get("block_ids") or []
+        if blocks:
+            focus_error = self.opener.focus_block(session_id, blocks[0])
+            if focus_error:
+                return focus_error
+        if window_id:
+            select_error = self.opener.select_window(session_id, window_id)
+            if select_error:
+                return select_error
         return None
 
     def close_session(self, session_id):
@@ -2623,7 +2713,7 @@ class Dashboard:
         fd = sys.stdin.fileno()
         old_term = termios.tcgetattr(fd)
         out = sys.stdout
-        out.write(ALT_SCREEN_ON + CURSOR_HIDE + MOUSE_ON)
+        out.write(ALT_SCREEN_ON + CURSOR_HIDE + MOUSE_ON + FOCUS_ON)
         out.flush()
         if self.pinned:
             state = read_pin_state(self.pin_path)
@@ -2681,7 +2771,7 @@ class Dashboard:
                             break
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old_term)
-            out.write(MOUSE_OFF + CURSOR_SHOW + ALT_SCREEN_OFF)
+            out.write(FOCUS_OFF + MOUSE_OFF + CURSOR_SHOW + ALT_SCREEN_OFF)
             out.flush()
         return 0
 

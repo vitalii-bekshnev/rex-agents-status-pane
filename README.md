@@ -24,8 +24,10 @@ No dependencies beyond `python3` and the `rex` CLI.
   is also grouped by machine. Use `group_by = "status"` for status sections or
   `group_by = "machine"` for machine sections.
 - Shows session name, tab name (window label or terminal title), and status
-  details for the selected agent. The row pointer starts on the agent in the
-  same tab as the dashboard pane.
+  details for the selected agent. The row pointer tracks the agent in the same
+  tab as the dashboard pane: it resets when that tab/window gains focus, after
+  opening an agent, and after creating a session or tab. Tabs with no agent
+  show no pointer rather than pointing at another tab.
 - Empty tabs are listed too, so tabs with no agent yet can still be opened,
   reordered, or closed.
 - Keyboard and mouse: <kbd>↑</kbd>/<kbd>↓</kbd> or <kbd>j</kbd>/<kbd>k</kbd>
@@ -35,15 +37,18 @@ No dependencies beyond `python3` and the `rex` CLI.
 - Right-click context menu: empty space → **New session**; a session →
   **New tab** or **Close session**; a tab → **New tab** or **Close tab**.
   Name prompts show a dim random placeholder; typing clears it and submitting
-  empty uses the placeholder.
+  empty uses the placeholder. Newly created sessions/tabs are opened, selected
+  in the Rex app, and focused on their terminal content right away.
 - Drag a session header to reorder sessions (with all their tabs); drag a tab
   row within a session to reorder tabs. Both use Rex's own session/window order.
 - Pin with <kbd>p</kbd> to show the dashboard in every session and every tab.
   Each tab gets its own persistent pane at the configured side and ratio;
   switching tabs or sessions does not move panes or resize existing splits, and
-  new sessions/tabs get one automatically. The active tab's pinned pane is
-  focused so clicks reach it on the first click. <kbd>p</kbd> again unpins
-  (closes the other copies and keeps the current pane as a normal dashboard).
+  new sessions/tabs get one automatically. Switching tabs focuses the tab's
+  terminal content automatically; the pinned pane only takes focus when you
+  click it. Creating a session or tab through the panel opens and focuses the new
+  session/tab immediately. <kbd>p</kbd> again unpins (closes the other copies and
+  keeps the current pane as a normal dashboard).
 - Refreshes every second; spinner animates locally.
 
 ## Install
@@ -83,10 +88,11 @@ Pinned panes split the window root layout at the configured fraction, so every
 pane gets the same fixed width even in tabs that already contain multiple
 splits. They are placed once and are never moved on tab or session switches, so
 switching tabs does not make the pane disappear/reappear or resize existing
-panes. The manager focuses the active tab's pinned pane (and the target tab's
-pinned pane when you open an agent or empty tab), keeping the pane active and
-single-click navigation working. Press <kbd>p</kbd> again (or quit the pinned
-pane) to unpin and remove the copies.
+panes. The manager keeps terminal content focused on tab switches and after
+opening an agent or empty tab, never leaving focus stuck in the pinned panel.
+Pinned panes use terminal focus reporting (`CSI ?1004`) to reset their row
+pointer to the agent in their own tab whenever that tab gains focus. Press
+<kbd>p</kbd> again (or quit the pinned pane) to unpin and remove the copies.
 
 The pin state lives in `~/.local/state/rex-agents-status-pane/pin.json` (or
 `$XDG_STATE_HOME/rex-agents-status-pane/pin.json`). Pinned panes use the block
