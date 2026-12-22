@@ -9,7 +9,23 @@ agent and press <kbd>Enter</kbd>, or click it, to open its session and tab.
 
 No dependencies beyond `python3` and the `rex` CLI.
 
-## Features
+## Reading the pane
+
+The header shows the total agent count and pin state. The next line counts
+agents needing attention (blocked or error), active agents (working or running),
+completed agents and idle agents. A `?` count appears for unknown states.
+Narrow panes use icons for these totals and show **agents / tabs** beside
+each session name.
+
+Read each row from left to right as status, provider and tab. Wider panes
+add provider names and room for a separate task title. A dim `┄` marks a tab
+without an agent. The `▌` marks the selection, even when the mouse hovers
+elsewhere. The footer shows the visible row range when scrolling, details for
+the selection, and shortcuts that fit the pane. Action messages temporarily
+replace the details. **Stale** means the last snapshot is still visible while
+the dashboard retries.
+
+## Controls and features
 
 - Live dashboard in a regular Rex terminal split (works on Rex 1.0.x).
 - Detects agents from the terminal's Program Status Protocol (OSC 7501),
@@ -19,8 +35,7 @@ No dependencies beyond `python3` and the `rex` CLI.
   (`cod-openai`), pi (`fae-pi`). Nerd Fonts 3.5 or newer is recommended.
 - Status icons: `!` blocked, `✗` error, spinner working, `●` running, `✓` done,
   `○` idle, `?` unknown.
-- Sections by session by default, with agents sorted by status priority and tab
-  inside each session. When agents run on more than one machine, each session
+- Sections by session by default, in Rex tab order. When agents run on more than one machine, each session
   is also grouped by machine. Use `group_by = "status"` for status sections or
   `group_by = "machine"` for machine sections.
 - Shows session name, tab name (window label or terminal title), and status
@@ -36,11 +51,17 @@ No dependencies beyond `python3` and the `rex` CLI.
   <kbd>q</kbd>/<kbd>Esc</kbd> closes.
 - Right-click context menu: empty space → **New session**; a session →
   **New tab** or **Close session**; a tab → **New tab** or **Close tab**.
+  Press <kbd>m</kbd> for the selected agent’s tab menu or <kbd>n</kbd> for
+  a new session. In a menu, use arrows or <kbd>j</kbd>/<kbd>k</kbd> to move,
+  <kbd>Enter</kbd> to choose and <kbd>Esc</kbd> to cancel.
   Name prompts show a dim random placeholder; typing clears it and submitting
-  empty uses the placeholder. Newly created sessions/tabs are opened, selected
+  empty uses the placeholder. If creation fails, edit the name and retry or
+  press <kbd>Esc</kbd> to cancel. Newly created sessions/tabs are opened, selected
   in the Rex app, and focused on their terminal content right away.
 - Drag a session header to reorder sessions (with all their tabs); drag a tab
-  row within a session to reorder tabs. Both use Rex's own session/window order.
+  row within a session to reorder tabs. The highlighted
+  destination shows ↑ for before or ↓ for after. Release to move, or press
+  <kbd>Esc</kbd> to cancel.
 - Pin with <kbd>p</kbd> to show the dashboard in every session and every tab.
   Each tab gets its own persistent pane at the configured side and ratio;
   switching tabs or sessions does not move panes or resize existing splits, and
@@ -141,20 +162,7 @@ require("agents-status-pane").setup{
 }
 ```
 
-## How it works
-
-- `lua/agents-status-pane.lua` registers the `agents_status_pane_toggle` action,
-  binds it, and launches the dashboard in a terminal split.
-- `lua/collect.lua` runs through `rex do` each refresh, attaches to every
-  session, and collects sessions, windows, terminal blocks, program status
-  records, foreground processes, terminal titles, and hosts.
-- `agents-status-pane.py` normalizes agents, groups sections, renders the TUI,
-  handles keyboard/mouse input, drag reorder, context menus, prompts, and asks
-  the Rex app to select a session/tab. Its `--pin-manager` mode maintains pinned
-  panes across sessions and tabs using the Rex API and the pin state file.
-  Pinned dashboards share one cached collector snapshot so many pinned panes do
-  not multiply collector polling; `lua/manager_sync.lua` gives the manager a
-  compact structural snapshot in one call for fast focus tracking.
+## Agent detection
 
 Agents are detected from `effective_app`/`app` in program status records
 (`claude-code`, `grok`, `omp`, `codex`, `pi`, plus aliases), then from the
@@ -171,5 +179,9 @@ ATTENTION**. Agents with no status record but a live agent process are shown as
 ```sh
 python3 agents-status-pane.py --once
 python3 agents-status-pane.py --once --group-by status
-rex do lua/collect.lua --json | jq
+COLUMNS=30 python3 agents-status-pane.py --once
 ```
+
+Omit `--once` to use the interactive dashboard. Run
+`python3 agents-status-pane.py --help` for launch options. Use `--script`
+to override the dashboard path for the pin manager and pinned copies.

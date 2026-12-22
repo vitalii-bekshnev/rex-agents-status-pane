@@ -38,6 +38,7 @@ MOUSE_ON = "\033[?1003h\033[?1006h"
 MOUSE_OFF = "\033[?1006l\033[?1003l"
 FOCUS_ON = "\033[?1004h"
 FOCUS_OFF = "\033[?1004l"
+SELECT_BG = "\033[48;5;23m"
 HOVER_BG = "\033[48;5;237m"
 DROP_BG = "\033[48;5;24m"
 DEFAULT_PANE_LABEL = "agents-status-pane"
@@ -147,7 +148,7 @@ def sanitize(text):
 
 
 def char_width(ch):
-    if unicodedata.combining(ch):
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Cf"):
         return 0
     if unicodedata.east_asian_width(ch) in ("W", "F"):
         return 2
@@ -223,6 +224,16 @@ def render_padded(parts, width, base_style=""):
         if used < width:
             rendered += base_style + (" " * (width - used)) + RESET
     return rendered
+
+
+def aligned(label, trailing, width, fill=" "):
+    """Reserve the trailing field before clipping the label."""
+    names, text = label
+    room = width - text_width(trailing[1])
+    if room < 2:
+        return [label]
+    clipped = fit_text(text, room - 1)
+    return [(names, clipped), ("gray", fill * (room - text_width(clipped))), trailing]
 
 
 def basename(value):
@@ -1843,6 +1854,7 @@ class Dashboard:
         self.pin_path = pin_state_path()
         self.cache_path = snapshot_cache_path()
         self.pinned = bool(read_pin_state(self.pin_path).get("pinned"))
+        self.focused = True
         self.hover_key = None
         self.menu = None
         self.menu_rect = None
@@ -1906,7 +1918,7 @@ class Dashboard:
         pid = state.get("manager_pid")
         if pid and process_alive(pid):
             return
-        command = [sys.executable or "python3", os.path.abspath(__file__), "--pin-manager"]
+        command = [sys.executable or "python3", self.args.script, "--pin-manager"]
         try:
             proc = subprocess.Popen(
                 command,
@@ -1949,7 +1961,7 @@ class Dashboard:
         client_id = self.opener.discover_client() or self.args.client
         launch = {
             "python": sys.executable or "python3",
-            "script": os.path.abspath(__file__),
+            "script": self.args.script,
             "collector": os.path.abspath(self.collector_path),
             "rex": shutil.which(self.rex_path) or self.rex_path,
             "interval": self.interval,
@@ -2005,8 +2017,6 @@ class Dashboard:
 
     def refresh(self):
         self.pinned = bool(read_pin_state(self.pin_path).get("pinned"))
-        if self.hover_key and self.hover_key not in self.agent_line_index:
-            self.hover_key = None
         try:
             raw = load_raw(
                 self.rex_path,
@@ -2020,8 +2030,6 @@ class Dashboard:
             self.last_fetch = time.monotonic()
         except Exception as exc:
             self.refresh_error = str(exc)
-            if not self.agents:
-                self.display_lines, self.agent_line_index = [], {}
             return
         old_index = self.selected_index()
         old_key = self.selected_key
@@ -2141,6 +2149,8 @@ class Dashboard:
             self.reset_selection_to_current_window()
 
     def line_at_y(self, y):
+        if not 3 <= y < 3 + self.last_height:
+            return None, None
         idx = self.scroll + (y - 3)
         if 0 <= idx < len(self.display_lines):
             return idx, self.display_lines[idx]
@@ -2153,7 +2163,9 @@ class Dashboard:
             self.handle_mouse(button, x, y, final)
             return
         if kind == "focus":
-            if event[1]:
+            self.focused = event[1]
+            self.hover_key = None
+            if self.focused:
                 self.reset_selection_to_current_window()
             return
         if kind != "key":
@@ -2167,19 +2179,38 @@ class Dashboard:
             elif key == "enter":
                 self.submit_prompt()
             elif key == "backspace":
+                self.prompt.pop("error", None)
                 self.prompt["value"] = self.prompt["value"][:-1]
             elif len(key) == 1 and key.isprintable():
+                self.prompt.pop("error", None)
                 self.prompt["value"] += key
             return
 
         if self.menu is not None:
-            if key == "esc":
-                self.menu = None
-                self.menu_rect = None
-                return
-            self.menu = None
-            self.menu_rect = None
+            items = self.menu["items"]
+            index = self.menu["hover"]
+            if key in ("up", "k", "down", "j"):
+                step = 1 if key in ("down", "j") else -1
+                self.menu["hover"] = 0 if index is None else (index + step) % len(items)
+            elif key == "enter" and index is not None:
+                self.execute_menu_item(items[index])
+            elif key in ("esc", "m", "q", "ctrl+c", "ctrl+d"):
+                self.menu = self.menu_rect = None
+            return
 
+        if self.drag:
+            self.drag = self.drag_target = None
+            if key == "esc":
+                return
+        if key == "n":
+            self.open_prompt("new_session")
+            return
+        if key == "m":
+            self.need_ensure_visible = True
+            self.ensure_visible(self.last_height)
+            index = self.agent_line_index.get(self.selected_key)
+            self.open_context_menu(2, 3 + index - self.scroll if index is not None else 1)
+            return
         if key in ("q", "Q", "esc", "ctrl+c", "ctrl+d"):
             if self.pinned:
                 self.unpin_for_quit()
@@ -2207,6 +2238,8 @@ class Dashboard:
         if self.prompt is not None:
             return
         if button & 64:
+            if self.menu:
+                return
             if final == "M":
                 if button & 3 == 0:
                     self.scroll_by(-3)
@@ -2215,8 +2248,9 @@ class Dashboard:
             return
 
         if self.menu is not None:
-            if final == "M" and (button & 32) and (button & 3) == 3:
-                self.hover_menu(x, y)
+            if button & 32:
+                if (button & 3) == 3:
+                    self.hover_menu(x, y)
                 return
             if final == "M" and (button & 3) == 2:
                 self.open_context_menu(x, y)
@@ -2418,7 +2452,13 @@ class Dashboard:
             ]
         else:
             items = [{"label": "+ New session…", "action": "new_session"}]
-        self.menu = {"x": x, "y": y, "items": items, "hover": None}
+        title = "Rex"
+        if kind == "section" and line.get("session_id"):
+            title = slabel
+        elif kind in ("agent", "empty_window"):
+            title = line.get("agent", line).get("tab") or "Tab"
+        self.menu = {"x": x, "y": y, "items": items, "hover": 0, "title": title}
+        self.hover_key = None
         self.menu_rect = None
         self.drag = None
         self.drag_target = None
@@ -2431,7 +2471,7 @@ class Dashboard:
         left = rect["left"]
         width = rect["width"]
         height = rect["height"]
-        if not (top <= y < top + height and left <= x < left + width):
+        if not (top <= y < top + height and left < x < left + width - 1):
             return None
         item_index = y - (top + 1)
         items = self.menu.get("items") or []
@@ -2471,10 +2511,10 @@ class Dashboard:
 
     def open_prompt(self, kind, session_id=None, session_label=None):
         if kind == "new_session":
-            title = "New session name"
+            title = "New session"
             placeholder = random_name("session")
         else:
-            title = "New tab name"
+            title = "New tab"
             placeholder = random_name("tab")
         self.prompt = {
             "kind": kind,
@@ -2494,7 +2534,7 @@ class Dashboard:
         if prompt is None:
             return
         name = (prompt.get("value") or "").strip() or prompt["placeholder"]
-        self.prompt = None
+        self.action_message = None
         if prompt["kind"] == "new_session":
             error = self.create_session(name)
             ok_message = "Created session %s" % name
@@ -2505,9 +2545,11 @@ class Dashboard:
             error = None
             ok_message = "Created"
         if error:
-            self.set_message(error, "error", 7.0)
+            prompt["error"] = sanitize(error)
         else:
-            self.set_message(ok_message, "info", 2.5)
+            self.prompt = None
+            if not self.action_message:
+                self.set_message(ok_message, "info", 2.5)
             self.refresh()
             self.reset_selection_to_current_window()
 
@@ -2529,15 +2571,17 @@ class Dashboard:
         first = (data.get("initial_windows") or [{}])[0]
         window_id = first.get("window_id")
         blocks = first.get("block_ids") or []
+        return self.focus_created(session_id, window_id, blocks)
+
+    def focus_created(self, session_id, window_id, blocks):
+        # Creation succeeded. A focus failure must not invite duplicate creation.
+        error = None
         if session_id and blocks:
-            focus_error = self.opener.focus_block(session_id, blocks[0])
-            if focus_error:
-                return focus_error
-        if session_id and window_id:
-            select_error = self.opener.select_window(session_id, window_id)
-            if select_error:
-                return select_error
-        return None
+            error = self.opener.focus_block(session_id, blocks[0])
+        if session_id and window_id and not error:
+            error = self.opener.select_window(session_id, window_id)
+        if error:
+            self.set_message(error, "error", 7.0)
 
     def create_tab(self, session_id, name):
         if not session_id:
@@ -2566,15 +2610,7 @@ class Dashboard:
             data = {}
         window_id = data.get("window_id")
         blocks = data.get("block_ids") or []
-        if blocks:
-            focus_error = self.opener.focus_block(session_id, blocks[0])
-            if focus_error:
-                return focus_error
-        if window_id:
-            select_error = self.opener.select_window(session_id, window_id)
-            if select_error:
-                return select_error
-        return None
+        return self.focus_created(session_id, window_id, blocks)
 
     def close_session(self, session_id):
         if not session_id:
@@ -2676,127 +2712,94 @@ class Dashboard:
         self.need_ensure_visible = False
 
     def render_header(self, cols, frame):
-        counts = Counter(a["state"] for a in self.agents)
-        attention = counts["blocked"] + counts["error"]
-        working = counts["working"] + counts["running"]
-        parts = [
-            ("bold cyan", " REX AGENTS"),
-            ("dim", "  %d agent%s" % (len(self.agents), "" if len(self.agents) == 1 else "s")),
-        ]
-        if attention:
-            parts.append(("", "  "))
-            parts.append(("red", "! %d attention" % attention))
-        if working:
-            parts.append(("", "  "))
-            parts.append(("amber", "%s %d working" % (SPINNER[frame % len(SPINNER)], working)))
-        if counts["done"]:
-            parts.append(("", "  "))
-            parts.append(("green", "✓ %d done" % counts["done"]))
-        if counts["idle"]:
-            parts.append(("", "  "))
-            parts.append(("gray", "○ %d idle" % counts["idle"]))
-        if counts["unknown"]:
-            parts.append(("", "  "))
-            parts.append(("gray", "? %d" % counts["unknown"]))
-        if self.pinned:
-            parts.append(("", "  "))
-            parts.append(("bold yellow", "◆ PINNED"))
+        badge = "◆ pinned" if self.pinned else self.group_by
         if self.refresh_error:
-            parts.append(("", "  "))
-            parts.append(("red", "! refresh error"))
-        clock = time.strftime("%H:%M:%S")
-        # Rebuild left width from plain text to right-align the clock.
-        plain = "".join(p[1] for p in parts)
-        if text_width(plain) + 2 + len(clock) <= cols:
-            pad = cols - text_width(plain) - len(clock) - 1
-            if pad >= 2:
-                parts.append(("dim", " " * pad + clock))
-                return render_parts(parts, cols)
+            badge = "! stale" if self.display_lines else "! offline"
+        color = "red" if self.refresh_error else ("cyan" if self.pinned else "gray")
+        if cols >= 47:
+            badge += "  " + time.strftime("%H:%M:%S")
+        title = " REX  /  AGENTS  %2d" % len(self.agents) if cols >= 36 else " AGENTS  %2d" % len(self.agents)
+        return render_parts(aligned(("bold", title), (color, badge), cols), cols)
+
+    def render_summary(self, cols, frame):
+        counts = Counter(a["state"] for a in self.agents)
+        active = counts["working"] + counts["running"]
+        icon = SPINNER[frame % len(SPINNER)] if counts["working"] else "●"
+        fields = [
+            ("!", "attention", counts["blocked"] + counts["error"], "red"),
+            (icon, "active", active, "amber"),
+            ("✓", "done", counts["done"], "green"),
+            ("○", "idle", counts["idle"], "gray"),
+        ]
+        if counts["unknown"]:
+            fields.append(("?", "unknown", counts["unknown"], "gray"))
+        for verbose in (True, False):
+            parts = []
+            for mark, label, count, color in fields:
+                parts.append((color if count else "gray", f" {mark}{count:3}"))
+                if verbose:
+                    parts.append(("dim", " " + label + " "))
+            if sum(len(t) for _, t in parts) <= cols:
+                break
         return render_parts(parts, cols)
 
     def render_row(self, agent, selected, cols, frame, hovered=False, drop=False):
-        status_info = STATUS.get(agent["state"], STATUS["unknown"])
-        status_color = status_info["color"]
-        agent_color = agent["agent_color"]
-        icon = status_icon(agent, frame)
-        if selected:
-            marker_style, marker = "bold cyan", "▌"
-        elif hovered or drop:
-            marker_style, marker = "bold cyan", "▸"
-        else:
-            marker_style, marker = "dim", " "
-
-        prefix_parts = [
-            (marker_style, marker),
-            ("", " "),
-            (status_color, icon),
-            ("", " "),
-            (agent_color, agent["agent_icon"]),
-            ("", " "),
+        color = STATUS.get(agent["state"], STATUS["unknown"])["color"]
+        marker = self.drop_marker() if drop else ("▌" if selected else " ")
+        parts = [
+            ("bold cyan", marker + " "),
+            (color, status_icon(agent, frame) + " "),
+            (agent["agent_color"], agent["agent_icon"] + " "),
         ]
-        prefix_width = 6
-        name = agent["agent_name"]
-        session = agent["session_label"]
+        if cols >= 47:
+            parts.append(("white" if selected else "gray", f'{agent["agent_name"]:<8}'))
         tab = agent["tab"] or "."
-        show_name = cols >= 46
-        show_session = cols >= 34
-        name_part = ("%s  " % name) if show_name else ""
-        session_part = ("  (%s)" % session) if show_session else ""
-        # Shrink side fields if the tab title would get too little room.
-        if show_name and prefix_width + text_width(name_part) + text_width(session_part) + 12 > cols:
-            show_name = False
-            name_part = ""
-        if show_session and prefix_width + text_width(name_part) + text_width(session_part) + 10 > cols:
-            show_session = False
-            session_part = ""
-        if show_session:
-            max_session = max(6, cols // 4)
-            if text_width(session) > max_session:
-                session = fit_text(session, max_session)
-                session_part = "  (%s)" % session
-        tab_width = max(1, cols - prefix_width - text_width(name_part) - text_width(session_part))
-        tab_fit = fit_text(tab, tab_width)
-        parts = list(prefix_parts)
-        if show_name:
-            parts.append(("bold " + agent_color, name_part.rstrip()))
-            parts.append(("", "  "))
-        parts.append(("bold white" if selected else "white", tab_fit))
-        if show_session:
-            parts.append(("dim", session_part))
-        if drop and not selected:
-            base_style = DROP_BG
-        elif hovered and not selected:
-            base_style = HOVER_BG
-        else:
-            base_style = ""
-        return render_padded(parts, cols, base_style=base_style)
+        room = cols - sum(text_width(t) for _, t in parts)
+        extra = agent.get("record_title")
+        if self.group_by != "session" and cols >= 32:
+            extra = agent["session_label"]
+        elif cols < 44 or extra == tab:
+            extra = None
+        label = [("bold white" if selected else "", tab)]
+        if extra:
+            label = aligned(label[0], ("gray", "  " + fit_text(extra, room // 2)), room)
+        base = HOVER_BG if hovered else ""
+        if selected and self.focused:
+            base = SELECT_BG
+        if drop:
+            base = DROP_BG
+        return render_padded(parts + label, cols, base)
+
+    def drop_marker(self):
+        return "↓" if self.drag_target["target"]["after"] else "↑"
 
     def render_detail(self, cols, frame):
         now = time.monotonic()
         if self.drag and self.drag.get("active") and self.drag.get("payload"):
             payload = self.drag["payload"]
             target = self.drag.get("target")
-            if payload.get("kind") == "session":
-                text = "Dragging session %s" % sanitize(payload.get("label") or "")
-            else:
-                text = "Dragging tab %s" % sanitize(payload.get("label") or "")
             if target:
-                text += " %s %s" % (
-                    "after" if target.get("after") else "before",
-                    sanitize(target.get("label") or ""),
-                )
-            else:
-                text += " — drop on a destination"
-            return render_parts([("cyan", " " + text)], cols)
+                direction = "after" if target["after"] else "before"
+                room = max(1, (cols - len(direction) - 4) // 2)
+                return render_parts([
+                    ("", " " + fit_text(payload["label"], room)),
+                    ("bold cyan", f" {direction} "),
+                    ("", fit_text(target["label"], room)),
+                ], cols)
+            hint = "a session header" if payload["kind"] == "session" else "a tab here"
+            return render_parts([("cyan", " Drop on " + hint)], cols)
         if self.action_message and now < self.action_message_until:
             text, kind = self.action_message
+            if "Remote Control" in text and cols < 78:
+                text = "Enable Remote Control"
             color = "red" if kind == "error" else "green"
-            return render_parts([(color, " " + sanitize(text))], cols)
+            return render_parts([(color, (" ! " if kind == "error" else " ✓ ") + sanitize(text))], cols)
         if self.refresh_error:
             return render_parts([("red", " ! " + sanitize(self.refresh_error))], cols)
         agent = self.selected_agent()
         if not agent:
-            return render_parts([("dim", " No agents found in Rex sessions.")], cols)
+            hint = " ↑↓ Select an agent" if self.agents else " Right-click for actions"
+            return render_parts([("dim", hint)], cols)
         status_info = STATUS.get(agent["state"], STATUS["unknown"])
         agent_color = agent["agent_color"]
         icon = status_icon(agent, frame)
@@ -2809,25 +2812,31 @@ class Dashboard:
         ]
         if self.multi_machine:
             parts.append(("dim", " · " + agent["machine"]))
-        parts.append(("dim", " · " + agent["session_label"] + " / " + agent["tab"]))
-        extra = agent.get("msg") or agent.get("record_title") or ""
-        if extra:
-            parts.append(("dim", " — " + extra))
+        extra = agent.get("msg") or agent.get("record_title") or agent["tab"]
+        parts.append(("", "  " + extra))
+        parts.append(("dim", " · " + agent["session_label"]))
+        if extra != agent["tab"]:
+            parts.append(("dim", " / " + agent["tab"]))
         return render_parts(parts, cols)
 
     def render_help(self, cols):
-        pin_hint = "p unpin" if self.pinned else "p pin"
-        if cols >= 78:
-            text = " ↑↓/jk select  ⏎ open  click open  right-click menu  drag reorder  %s  r  q quit" % pin_hint
-        elif cols >= 64:
-            text = " ↑↓/jk select  ⏎ open  click open  %s  r refresh  q quit" % pin_hint
-        elif cols >= 50:
-            text = " ↑↓/jk select  ⏎ open  %s  r refresh  q quit" % pin_hint
-        elif cols >= 36:
-            text = " ↑↓ select  ⏎ open  %s  r  q" % pin_hint
+        if self.menu:
+            hints = [("↑↓", "move"), ("↵", "pick"), ("Esc", "back")]
+        elif self.drag and self.drag["active"]:
+            hints = [("Release", "move" if self.drag_target else "cancel"), ("Esc", "cancel")]
         else:
-            text = " ↑↓ ⏎ %s r q" % pin_hint
-        return render_parts([("dim", text)], cols)
+            hints = [("↑↓", "move"), ("↵", "open"), ("m", "menu"),
+                     ("p", "unpin" if self.pinned else "pin"), ("r", "refresh"),
+                     ("q", "quit"), ("n", "session"), ("drag", "reorder")]
+        parts = []
+        used = 0
+        for key, action in hints:
+            size = len(key) + len(action) + 3
+            if used + size - 1 > cols:
+                break
+            parts.extend([("bold cyan", " " + key), ("dim", " " + action + " ")])
+            used += size
+        return render_parts(parts, cols)
 
     def render(self, cols, rows, frame):
         # Keep one empty cell on the right: a full-width row leaves the cursor
@@ -2837,6 +2846,8 @@ class Dashboard:
         self.rows = rows
         width = max(1, cols - 1)
         height = self.list_height(rows)
+        if self.last_height != height:
+            self.need_ensure_visible = True
         self.last_height = height
         self.ensure_visible(height)
         max_scroll = max(0, len(self.display_lines) - height)
@@ -2851,13 +2862,16 @@ class Dashboard:
             drop = key is not None and key == drop_key
             if kind == "section":
                 color = line.get("color") or "cyan"
-                title = line["title"]
-                parts = [
-                    ("bold " + color, " " + title),
-                    ("dim", "  %d" % line["count"]),
-                ]
-                if line.get("window_count"):
-                    parts.append(("dim", "  %d tab%s" % (line["window_count"], "" if line["window_count"] == 1 else "s")))
+                count = line["count"]
+                totals = f" {count} agent" + ("s" if count != 1 else "")
+                if "window_count" in line:
+                    tabs = line["window_count"]
+                    totals += f" · {tabs} tab" + ("s" if tabs != 1 else "")
+                    if width < 42:
+                        totals = f" {count} / {tabs}"
+                mark = self.drop_marker() if drop else "╶"
+                title = mark + " " + line["title"] + " "
+                parts = aligned(("bold " + color, title), ("gray", totals), width, "─")
                 base_style = DROP_BG if drop else (HOVER_BG if hovered else "")
                 display.append(render_padded(parts, width, base_style=base_style))
             elif kind == "machine":
@@ -2885,40 +2899,46 @@ class Dashboard:
                 )
             elif kind == "empty_window":
                 tab = line.get("tab") or line.get("window_label") or "tab"
-                session_part = "  (%s)" % line.get("session_label", "")
-                if width < 38:
-                    session_part = ""
-                label_width = max(1, width - 5 - text_width(session_part))
-                tab_fit = fit_text(tab, label_width)
-                marker = "▸ " if (hovered or drop) else "  "
-                parts = [
-                    ("dim", marker),
-                    ("dim", "○ "),
-                    ("white" if drop else "dim", tab_fit),
-                ]
-                if session_part:
-                    parts.append(("dim", session_part))
+                marker = self.drop_marker() if drop else " "
+                parts = [("cyan", marker), ("gray", "   ┄ "), ("white" if drop else "dim", tab)]
+                if width >= 47:
+                    parts[1] = ("gray", "   ┄ terminal")
+                    parts.insert(2, ("", " "))
                 base_style = DROP_BG if drop else (HOVER_BG if hovered else "")
                 display.append(render_padded(parts, width, base_style=base_style))
             else:
                 display.append("")
-        if not display and not self.refresh_error:
-            display = [render_parts([("dim", " No agents found in Rex sessions.")], width)]
+        if not display:
+            if self.refresh_error:
+                title, hint = "Cannot load Rex sessions", "Retrying automatically"
+            elif self.sessions:
+                title, hint = "No agents running", "Start an agent in a tab"
+            else:
+                title, hint = "No sessions yet", "Press n to create one"
+            display = [
+                render_parts([("bold", " " + title)], width),
+                render_parts([("dim", " " + hint)], width),
+            ]
 
-        lines = []
-        lines.append(self.render_header(width, frame))
-        lines.append(style("dim") + ("─" * width) + RESET)
+        lines = [self.render_header(width, frame), self.render_summary(width, frame)]
         for idx in range(height):
             if idx < len(display):
                 lines.append(display[idx])
             else:
                 lines.append("")
         if rows >= 8:
-            lines.append(style("dim") + ("─" * width) + RESET)
+            position = ""
+            if max_scroll:
+                position = f" {self.scroll + 1}–{self.scroll + height} / {len(self.display_lines)}"
+            if self.action_message and width < 78 and "Remote Control" in self.action_message[0]:
+                lines.append(render_parts([("red", " Rex.app › Settings › General")], width))
+            else:
+                rule = "─" * max(0, width - len(position))
+                lines.append(render_parts([("gray", rule + position)], width))
             lines.append(self.render_detail(width, frame))
             lines.append(self.render_help(width))
         else:
-            lines.append(self.render_help(width))
+            lines.append(self.render_detail(width, frame) if self.refresh_error or self.action_message else self.render_help(width))
         # Keep exactly rows lines; terminal scroll must never move.
         if len(lines) > rows:
             lines = lines[:rows]
@@ -2928,39 +2948,43 @@ class Dashboard:
         if self.prompt is not None and len(lines) >= 2:
             prompt = self.prompt
             value = prompt.get("value") or ""
-            shown = value if value else prompt["placeholder"]
-            shown_style = "white" if value else "dim"
-            lines[-2] = render_parts(
-                [
-                    ("bold cyan", " " + prompt["title"] + ": "),
-                    (shown_style, shown),
-                    ("bold cyan", "▌"),
-                ],
-                width,
-            )
+            error = prompt.get("error")
+            if len(lines) >= 3:
+                context = " · " + prompt["session_label"] if prompt.get("session_label") else ""
+                lines[-3] = render_parts([("bold cyan", " " + prompt["title"]), ("dim", context)], width)
+            room = max(1, width - 4)
+            if value.strip():
+                tail = fit_text(value[::-1], room)[::-1]
+                if tail.startswith("…"):
+                    start = 1
+                    while start < len(tail) and not char_width(tail[start]):
+                        start += 1
+                    tail = "…" + tail[start:]
+                field = [("white", tail), ("cyan", "▏")]
+            else:
+                field = [("cyan", "▏"), ("dim", fit_text(prompt["placeholder"], room))]
+            lines[-2] = render_padded([("red" if error else "bold cyan", " › "), *field], width, HOVER_BG)
             lines[-1] = render_parts(
-                [("dim", " Enter create  Esc cancel  Backspace delete")],
+                [("red", " ! " + error)] if error else
+                [("cyan", " ↵ "), ("", "create" if value.strip() else "use default"), ("cyan", "  Esc "), ("", "cancel")],
                 width,
             )
 
         if self.menu is not None:
             items = self.menu.get("items") or []
             longest = max((text_width(item["label"]) for item in items), default=8)
-            box_width = min(max(18, longest + 4), max(10, width - 2))
+            box_width = min(width, max(22, longest + 5))
             box_height = len(items) + 2
             left = max(1, min(self.menu["x"], max(1, cols - box_width - 1)))
             top = max(1, min(self.menu["y"], max(1, rows - box_height)))
-            box = [
-                render_parts(
-                    [("dim", "╭" + ("─" * (box_width - 2)) + "╮")],
-                    box_width,
-                )
-            ]
+            title = fit_text(self.menu["title"], box_width - 5)
+            rule = "─" * max(0, box_width - 4 - text_width(title))
+            box = [render_parts([("gray", "╭ "), ("bold cyan", title), ("gray", " " + rule + "╮")], box_width)]
             for index, item in enumerate(items):
-                label = fit_text(item["label"], max(1, box_width - 4))
-                pad = " " * max(0, box_width - 4 - text_width(label))
+                label = fit_text(item["label"], max(1, box_width - 5))
+                pad = " " * max(0, box_width - 5 - text_width(label))
                 selected = self.menu.get("hover") == index
-                base_style = HOVER_BG if selected else ""
+                base_style = SELECT_BG if selected else HOVER_BG
                 if item.get("danger"):
                     color = "red"
                 elif selected:
@@ -2968,7 +2992,7 @@ class Dashboard:
                 else:
                     color = "white"
                 parts = [
-                    ("dim", "│ "),
+                    ("cyan" if selected else "dim", "│› " if selected else "│  "),
                     (color, label + pad),
                     ("dim", " │"),
                 ]
@@ -3075,6 +3099,8 @@ class Dashboard:
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(description="Interactive Rex agents status dashboard")
+    parser.add_argument("--script", type=os.path.abspath, default=os.path.abspath(__file__),
+                        help="Dashboard script for the pin manager and pinned copies")
     parser.add_argument("--rex", default=os.environ.get("REX_BIN", "rex"))
     parser.add_argument(
         "--collector",
