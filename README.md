@@ -24,16 +24,26 @@ No dependencies beyond `python3` and the `rex` CLI.
   is also grouped by machine. Use `group_by = "status"` for status sections or
   `group_by = "machine"` for machine sections.
 - Shows session name, tab name (window label or terminal title), and status
-  details for the selected agent.
+  details for the selected agent. The row pointer starts on the agent in the
+  same tab as the dashboard pane.
+- Empty tabs are listed too, so tabs with no agent yet can still be opened,
+  reordered, or closed.
 - Keyboard and mouse: <kbd>↑</kbd>/<kbd>↓</kbd> or <kbd>j</kbd>/<kbd>k</kbd>
   select, <kbd>Enter</kbd> opens, click opens, hover highlights the row, wheel
   scrolls, <kbd>g</kbd>/<kbd>G</kbd> jumps to top/bottom, <kbd>r</kbd> refreshes,
   <kbd>q</kbd>/<kbd>Esc</kbd> closes.
+- Right-click context menu: empty space → **New session**; a session →
+  **New tab** or **Close session**; a tab → **New tab** or **Close tab**.
+  Name prompts show a dim random placeholder; typing clears it and submitting
+  empty uses the placeholder.
+- Drag a session header to reorder sessions (with all their tabs); drag a tab
+  row within a session to reorder tabs. Both use Rex's own session/window order.
 - Pin with <kbd>p</kbd> to show the dashboard in every session and every tab.
   Each tab gets its own persistent pane at the configured side and ratio;
   switching tabs or sessions does not move panes or resize existing splits, and
-  new sessions/tabs get one automatically. <kbd>p</kbd> again unpins (closes the
-  other copies and keeps the current pane as a normal dashboard).
+  new sessions/tabs get one automatically. The active tab's pinned pane is
+  focused so clicks reach it on the first click. <kbd>p</kbd> again unpins
+  (closes the other copies and keeps the current pane as a normal dashboard).
 - Refreshes every second; spinner animates locally.
 
 ## Install
@@ -69,10 +79,14 @@ already open in that window.
 Press <kbd>p</kbd> in the dashboard to pin it. The current pane is marked pinned
 and copies are added to every tab of every session; a small background manager
 keeps one pinned pane in each tab (including newly created sessions and tabs).
-Pinned panes are placed once at the configured side and ratio and are never
-moved on tab or session switches, so switching tabs does not make the pane
-disappear/reappear or resize existing panes. Press <kbd>p</kbd> again (or quit
-the pinned pane) to unpin and remove the copies.
+Pinned panes split the window root layout at the configured fraction, so every
+pane gets the same fixed width even in tabs that already contain multiple
+splits. They are placed once and are never moved on tab or session switches, so
+switching tabs does not make the pane disappear/reappear or resize existing
+panes. The manager focuses the active tab's pinned pane (and the target tab's
+pinned pane when you open an agent or empty tab), keeping the pane active and
+single-click navigation working. Press <kbd>p</kbd> again (or quit the pinned
+pane) to unpin and remove the copies.
 
 The pin state lives in `~/.local/state/rex-agents-status-pane/pin.json` (or
 `$XDG_STATE_HOME/rex-agents-status-pane/pin.json`). Pinned panes use the block
@@ -124,10 +138,12 @@ require("agents-status-pane").setup{
   session, and collects sessions, windows, terminal blocks, program status
   records, foreground processes, terminal titles, and hosts.
 - `agents-status-pane.py` normalizes agents, groups sections, renders the TUI,
-  handles keyboard/mouse input, and asks the Rex app to select a session/tab.
-  Its `--pin-manager` mode maintains pinned panes across sessions and tabs using
-  the Rex API and the pin state file. Pinned dashboards share one cached
-  collector snapshot so many pinned panes do not multiply collector polling.
+  handles keyboard/mouse input, drag reorder, context menus, prompts, and asks
+  the Rex app to select a session/tab. Its `--pin-manager` mode maintains pinned
+  panes across sessions and tabs using the Rex API and the pin state file.
+  Pinned dashboards share one cached collector snapshot so many pinned panes do
+  not multiply collector polling; `lua/manager_sync.lua` gives the manager a
+  compact structural snapshot in one call for fast focus tracking.
 
 Agents are detected from `effective_app`/`app` in program status records
 (`claude-code`, `grok`, `omp`, `codex`, `pi`, plus aliases), then from the

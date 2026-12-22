@@ -7,6 +7,7 @@ Background data comes from lua/collect.lua, run through `rex do`.
 import argparse
 import json
 import os
+import random
 import re
 import select
 import shutil
@@ -36,6 +37,7 @@ CURSOR_SHOW = "\033[?25h"
 MOUSE_ON = "\033[?1003h\033[?1006h"
 MOUSE_OFF = "\033[?1006l\033[?1003l"
 HOVER_BG = "\033[48;5;237m"
+DROP_BG = "\033[48;5;24m"
 DEFAULT_PANE_LABEL = "agents-status-pane"
 PINNED_LABEL_SUFFIX = ":pinned"
 
@@ -212,6 +214,15 @@ def render_parts(parts, width, base_style=""):
     return "".join(out)
 
 
+def render_padded(parts, width, base_style=""):
+    rendered = render_parts(parts, width, base_style=base_style)
+    if base_style:
+        used = parts_width(parts, width)
+        if used < width:
+            rendered += base_style + (" " * (width - used)) + RESET
+    return rendered
+
+
 def basename(value):
     if not value:
         return ""
@@ -326,7 +337,7 @@ def window_tab_title(window, block):
     return "tab %s" % (window.get("index") or "?")
 
 
-def analyze_block(session, window, block, machine):
+def analyze_block(session, window, block, machine, session_index=0):
     records = block.get("status") or []
     if not isinstance(records, list):
         records = []
@@ -379,6 +390,7 @@ def analyze_block(session, window, block, machine):
         "updated_at": rec.get("updated_at"),
         "session_id": session.get("session_id"),
         "session_label": display_session,
+        "session_index": session_index,
         "window_id": window.get("window_id"),
         "window_label": sanitize(window.get("label")),
         "window_index": window.get("index") or 0,
@@ -410,6 +422,23 @@ def status_icon(agent, frame):
     if info["icon"] is None:
         return SPINNER[frame % len(SPINNER)]
     return info["icon"]
+
+
+def random_name(prefix):
+    return "%s-%04x" % (prefix, random.randrange(0x1000, 0x10000))
+
+
+def display_line_key(line):
+    kind = line.get("type")
+    if kind == "agent":
+        return line["agent"].get("key")
+    if kind == "empty_window":
+        return line.get("key")
+    if kind == "section" and line.get("session_id"):
+        return "session|" + line["session_id"]
+    if kind == "machine" and line.get("session_id"):
+        return "machine|%s|%s" % (line["session_id"], line.get("title"))
+    return None
 
 
 def clean_error(text):
@@ -568,6 +597,8 @@ def iter_window_blocks(view, windows=None):
         for layer in window.get("layers") or []:
             for block in layer.get("blocks") or []:
                 yield window, block
+        for block in window.get("blocks") or []:
+            yield window, block
 
 
 def find_block_in_view(view, block_id):
@@ -637,6 +668,20 @@ def launch_command(launch):
     return command
 
 
+def window_root_anchor(window):
+    if window.get("anchor_id"):
+        return window.get("anchor_id")
+    for layer in window.get("layers") or []:
+        if layer.get("kind") != "tiled":
+            continue
+        layout = layer.get("layout") or {}
+        anchor_id = layout.get("split_id") or layout.get("block_id")
+        if anchor_id:
+            return anchor_id
+    block = find_anchor_block(window)
+    return block.get("block_id") if block else None
+
+
 def ensure_pinned_in_window(rex, session_id, window, launch):
     label = pinned_block_label(launch)
     pinned = [
@@ -647,11 +692,11 @@ def ensure_pinned_in_window(rex, session_id, window, launch):
     if pinned:
         for block in pinned[1:]:
             rex.close_block(session_id, block["block_id"])
-        return
+        return pinned[0]["block_id"], False
 
-    anchor = find_anchor_block(window)
-    if anchor is None:
-        return
+    anchor_id = window_root_anchor(window)
+    if anchor_id is None:
+        return None, False
     side = launch.get("side", "before")
     if side != "after":
         side = "before"
@@ -666,12 +711,12 @@ def ensure_pinned_in_window(rex, session_id, window, launch):
             "options": {"cwd": cwd, "command": launch_command(launch)},
         }
     }
-    rex.call(
+    result, err = rex.call(
         session_id,
         "session.new_split",
         {
             "session_id": session_id,
-            "anchor_id": anchor["block_id"],
+            "anchor_id": anchor_id,
             "direction": "horizontal",
             "side": side,
             "ratio": share,
@@ -679,18 +724,60 @@ def ensure_pinned_in_window(rex, session_id, window, launch):
             "layout": layout,
         },
     )
+    block_id = None
+    if isinstance(result, dict) and result.get("block_ids"):
+        block_id = result["block_ids"][0]
+    return block_id, True
 
 
-def sync_pinned_session(rex, session_id, launch):
+def sync_pinned_view(rex, session_id, view, launch, active_seen=None):
+    active_id = view.get("active_window_id")
+    if active_seen is not None:
+        previous = active_seen.get(session_id)
+        active_seen[session_id] = active_id
+    else:
+        previous = active_id
+    first_seen = previous is None
+    active_changed = previous is not None and previous != active_id
+
+    for window in view.get("windows") or []:
+        window_id = window.get("window_id")
+        if not window_id:
+            continue
+        pinned_id, created = ensure_pinned_in_window(rex, session_id, window, launch)
+        if window_id == active_id and pinned_id:
+            should_focus = first_seen or active_changed or created
+            if should_focus and window.get("focused_block_id") != pinned_id:
+                rex.call(
+                    session_id,
+                    "session.focus_block",
+                    {"session_id": session_id, "block_id": pinned_id},
+                )
+
+
+def sync_pinned_session(rex, session_id, launch, active_seen=None):
     view, err = rex.session_view(session_id)
     if view is None:
         return
-    for window in view.get("windows") or []:
-        if window.get("window_id"):
-            ensure_pinned_in_window(rex, session_id, window, launch)
+    sync_pinned_view(rex, session_id, view, launch, active_seen)
 
 
-def sync_all_pinned(rex, launch):
+def sync_all_pinned(rex, launch, active_seen=None, sync_script=None):
+    snapshot = None
+    if sync_script:
+        snapshot, err = rex.json_call(["do", sync_script], timeout=8.0)
+        if not isinstance(snapshot, list):
+            snapshot = None
+    if snapshot is not None:
+        for view in snapshot:
+            session_id = view.get("session_id")
+            if not session_id:
+                continue
+            try:
+                sync_pinned_view(rex, session_id, view, launch, active_seen)
+            except Exception:
+                continue
+        return
     sessions, err = rex.list_sessions()
     if err is not None:
         return
@@ -699,7 +786,7 @@ def sync_all_pinned(rex, launch):
         if not session_id:
             continue
         try:
-            sync_pinned_session(rex, session_id, launch)
+            sync_pinned_session(rex, session_id, launch, active_seen)
         except Exception:
             continue
 
@@ -731,6 +818,9 @@ def cleanup_pinned(rex, launch, keep_block_id=None):
 
 def run_pin_manager(args):
     state_path = pin_state_path()
+    sync_script = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "lua", "manager_sync.lua"
+    )
     directory = os.path.dirname(state_path) or "."
     os.makedirs(directory, exist_ok=True)
     lock_fh = None
@@ -741,6 +831,7 @@ def run_pin_manager(args):
         except OSError:
             lock_fh.close()
             return 0
+    active_seen = {}
     try:
         while True:
             state = read_pin_state(state_path)
@@ -754,10 +845,10 @@ def run_pin_manager(args):
                 return 0
             if launch:
                 try:
-                    sync_all_pinned(rex, launch)
+                    sync_all_pinned(rex, launch, active_seen, sync_script)
                 except Exception:
                     pass
-            time.sleep(0.4)
+            time.sleep(0.15)
     finally:
         if lock_fh is not None:
             try:
@@ -905,15 +996,66 @@ def normalize(raw, host_labels):
     host_labels.update(raw, unknown)
 
     agents = []
-    for session in sessions:
+    for session_index, session in enumerate(sessions, 1):
         for window in session.get("windows") or []:
             for block in window.get("blocks") or []:
                 host_id = block.get("host_id")
                 machine = host_labels.label_for(host_id)
-                agent = analyze_block(session, window, block, machine)
+                agent = analyze_block(session, window, block, machine, session_index)
                 if agent is not None:
                     agents.append(agent)
     return agents
+
+
+def normalize_sessions(raw, host_labels, agents):
+    by_window = {}
+    for agent in agents:
+        by_window.setdefault(agent.get("window_id"), []).append(agent)
+    local_machine = (
+        host_labels.label_for(host_labels.local_host_id)
+        if host_labels.local_host_id
+        else (host_labels.local_name or "local")
+    )
+    result = []
+    for session_index, session in enumerate(raw.get("sessions") or [], 1):
+        session_id = session.get("session_id")
+        label = sanitize(session.get("label")) or session_id or "session"
+        windows = []
+        for window_index, window in enumerate(session.get("windows") or [], 1):
+            window_id = window.get("window_id")
+            window_agents = by_window.get(window_id, [])
+            host_id = None
+            for block in window.get("blocks") or []:
+                if block.get("host_id"):
+                    host_id = block["host_id"]
+                    break
+            machine = host_labels.label_for(host_id) if host_id else local_machine
+            if window_agents:
+                tab = window_agents[0].get("tab") or sanitize(window.get("label")) or "Tab"
+            else:
+                tab = sanitize(window.get("label")) or "Tab"
+            windows.append(
+                {
+                    "window_id": window_id,
+                    "window_label": sanitize(window.get("label")) or "Tab",
+                    "window_index": window.get("index") or window_index,
+                    "tab": tab,
+                    "agents": window_agents,
+                    "machine": machine,
+                    "anchor_id": window.get("anchor_id"),
+                }
+            )
+        all_agents = [agent for window in windows for agent in window["agents"]]
+        result.append(
+            {
+                "session_id": session_id,
+                "label": label,
+                "index": session_index,
+                "windows": windows,
+                "agents": all_agents,
+            }
+        )
+    return result
 
 
 def sort_agents(agents):
@@ -922,8 +1064,7 @@ def sort_agents(agents):
         agents,
         key=lambda a: (
             section_rank.get(a.get("section"), len(SECTION_ORDER)),
-            (a.get("session_label") or "").casefold(),
-            (a.get("tab") or "").casefold(),
+            a.get("session_index") or 0,
             a.get("window_index") or 0,
             a.get("block_id") or "",
         ),
@@ -999,10 +1140,75 @@ def build_sections(agents, group_by, multi_machine):
     return result
 
 
-def build_display_lines(agents, group_by, multi_machine):
-    sections = build_sections(agents, group_by, multi_machine)
+def build_display_lines(agents, group_by, multi_machine, sessions_meta=None):
     lines = []
     agent_line_index = {}
+    if group_by == "session" and sessions_meta is not None:
+        for session_index, session in enumerate(sessions_meta):
+            windows = session.get("windows") or []
+            lines.append(
+                {
+                    "type": "section",
+                    "title": session["label"],
+                    "count": len(session.get("agents") or []),
+                    "color": "cyan",
+                    "session_id": session["session_id"],
+                    "session_label": session["label"],
+                    "session_index": session["index"],
+                    "window_count": len(windows),
+                }
+            )
+            groups = []
+            if multi_machine:
+                by_machine = {}
+                for window in windows:
+                    by_machine.setdefault(window["machine"], []).append(window)
+                for machine in sorted(by_machine, key=lambda value: value.casefold()):
+                    groups.append(
+                        (
+                            machine,
+                            sorted(by_machine[machine], key=lambda w: w["window_index"]),
+                        )
+                    )
+            else:
+                groups.append(
+                    (None, sorted(windows, key=lambda w: w["window_index"]))
+                )
+            for machine, wins in groups:
+                if machine:
+                    lines.append(
+                        {
+                            "type": "machine",
+                            "title": machine,
+                            "session_id": session["session_id"],
+                        }
+                    )
+                for window in wins:
+                    window_agents = window.get("agents") or []
+                    if window_agents:
+                        for agent in window_agents:
+                            agent_line_index[agent["key"]] = len(lines)
+                            lines.append({"type": "agent", "agent": agent})
+                    else:
+                        lines.append(
+                            {
+                                "type": "empty_window",
+                                "session_id": session["session_id"],
+                                "session_label": session["label"],
+                                "window_id": window["window_id"],
+                                "window_label": window["window_label"],
+                                "window_index": window["window_index"],
+                                "tab": window["tab"],
+                                "machine": window["machine"],
+                                "key": "window|%s|%s"
+                                % (session["session_id"], window["window_id"]),
+                            }
+                        )
+            if session_index != len(sessions_meta) - 1:
+                lines.append({"type": "blank"})
+        return lines, agent_line_index
+
+    sections = build_sections(agents, group_by, multi_machine)
     for section_index, section in enumerate(sections):
         lines.append(
             {
@@ -1086,13 +1292,9 @@ class SessionOpener:
             return str(exc)
         return None
 
-    def open_agent(self, agent):
-        session_id = agent.get("session_id")
-        window_id = agent.get("window_id")
-        block_id = agent.get("block_id")
-        focus_error = self.focus_block(session_id, block_id)
-        if not window_id:
-            return focus_error
+    def select_window(self, session_id, window_id):
+        if not session_id or not window_id:
+            return "missing session or window"
         client_id = self.discover_client()
         if not client_id:
             return "No connected Rex app found"
@@ -1146,6 +1348,18 @@ class SessionOpener:
         if "not accepting actions" in err or "Remote Control" in err:
             return "Enable Remote Control in Rex.app (Settings > General) to jump between sessions"
         return err
+
+    def open_window(self, session_id, window_id):
+        return self.select_window(session_id, window_id)
+
+    def open_agent(self, agent):
+        session_id = agent.get("session_id")
+        window_id = agent.get("window_id")
+        block_id = agent.get("block_id")
+        focus_error = self.focus_block(session_id, block_id)
+        if not window_id:
+            return focus_error
+        return self.select_window(session_id, window_id)
 
 
 class InputParser:
@@ -1234,6 +1448,8 @@ class InputParser:
                     events.append(("key", "ctrl+c"))
                 elif byte == 0x04:
                     events.append(("key", "ctrl+d"))
+                elif byte in (0x08, 0x7F):
+                    events.append(("key", "backspace"))
                 elif 0x20 <= byte < 0x7F:
                     events.append(("key", chr(byte)))
                 continue
@@ -1296,13 +1512,22 @@ class Dashboard:
         self.cache_path = snapshot_cache_path()
         self.pinned = bool(read_pin_state(self.pin_path).get("pinned"))
         self.hover_key = None
+        self.menu = None
+        self.menu_rect = None
+        self.prompt = None
+        self.drag = None
+        self.drag_target = None
+        self.cols = 0
+        self.rows = 0
         self.current_session_id = None
+        self.current_window_id = None
         self.current_block_id = os.environ.get("REX_BLOCK") or None
         local_name = args.local_name or socket.gethostname().split(".")[0] or "local"
         self.host_labels = HostLabels(self.rex_path, local_name)
         self.opener = SessionOpener(self.rex_path, args.client)
         self.agents = []
         self.ordered_agents = []
+        self.sessions = []
         self.display_lines = []
         self.agent_line_index = {}
         self.multi_machine = False
@@ -1316,6 +1541,8 @@ class Dashboard:
         self.last_height = 1
         self.running = True
         self.parser = InputParser()
+        if self.current_block_id:
+            self.detect_context()
 
     def set_message(self, text, kind="error", seconds=5.0):
         self.action_message = (text, kind)
@@ -1336,6 +1563,7 @@ class Dashboard:
             if proc.returncode == 0:
                 data = json.loads(proc.stdout or "{}")
                 self.current_session_id = data.get("session_id")
+                self.current_window_id = data.get("window_id")
                 self.current_block_id = data.get("block_id") or block_id
                 return self.current_session_id, self.current_block_id
         except Exception:
@@ -1433,6 +1661,7 @@ class Dashboard:
                 max_age=max(0.2, self.interval * 0.85),
             )
             agents = normalize(raw, self.host_labels)
+            self.sessions = normalize_sessions(raw, self.host_labels, agents)
             self.refresh_error = None
             self.last_fetch = time.monotonic()
         except Exception as exc:
@@ -1450,18 +1679,27 @@ class Dashboard:
         machines = sorted({a["machine"] for a in agents})
         self.multi_machine = len(machines) > 1
         self.agents = sort_agents(agents)
-        lines, line_index = build_display_lines(self.agents, self.group_by, self.multi_machine)
+        lines, line_index = build_display_lines(
+            self.agents, self.group_by, self.multi_machine, self.sessions
+        )
         self.display_lines = lines
         self.agent_line_index = line_index
         self.ordered_agents = [line["agent"] for line in lines if line["type"] == "agent"]
+        line_keys = {display_line_key(line) for line in lines}
+        if self.hover_key and self.hover_key not in line_keys:
+            self.hover_key = None
         if old_key and old_key in line_index:
             self.selected_key = old_key
             if self.need_ensure_visible or was_visible:
                 self.need_ensure_visible = True
         else:
+            preferred = self.current_window_agent_key()
             if not self.ordered_agents:
                 self.selected_key = None
                 self.scroll = 0
+            elif preferred is not None:
+                self.selected_key = preferred
+                self.need_ensure_visible = True
             else:
                 idx = max(
                     0,
@@ -1472,6 +1710,17 @@ class Dashboard:
                 )
                 self.selected_key = self.ordered_agents[idx]["key"]
                 self.need_ensure_visible = True
+
+    def current_window_agent_key(self):
+        if not self.current_window_id:
+            return None
+        for agent in self.ordered_agents:
+            if agent.get("window_id") != self.current_window_id:
+                continue
+            if self.current_session_id and agent.get("session_id") != self.current_session_id:
+                continue
+            return agent.get("key")
+        return None
 
     def selected_index(self):
         if not self.selected_key:
@@ -1505,11 +1754,34 @@ class Dashboard:
         self.selected_key = self.ordered_agents[idx]["key"]
         self.need_ensure_visible = True
 
+    def focus_pinned_in_window(self, session_id, window_id):
+        if not self.pinned or not session_id or not window_id:
+            return False
+        rex = RexClient(self.rex_path)
+        view, err = rex.session_view(session_id)
+        if view is None:
+            return False
+        for window in view.get("windows") or []:
+            if window.get("window_id") != window_id:
+                continue
+            for _, block in iter_window_blocks(view, [window]):
+                if block.get("label") == self.pinned_label and block.get("block_id"):
+                    rex.call(
+                        session_id,
+                        "session.focus_block",
+                        {"session_id": session_id, "block_id": block["block_id"]},
+                    )
+                    return True
+        return False
+
     def open_selected(self):
         agent = self.selected_agent()
         if not agent:
             return
-        error = self.opener.open_agent(agent)
+        if self.focus_pinned_in_window(agent.get("session_id"), agent.get("window_id")):
+            error = self.opener.select_window(agent.get("session_id"), agent.get("window_id"))
+        else:
+            error = self.opener.open_agent(agent)
         if error:
             self.set_message(error, "error", seconds=7.0)
         else:
@@ -1519,26 +1791,42 @@ class Dashboard:
                 seconds=2.0,
             )
 
+    def line_at_y(self, y):
+        idx = self.scroll + (y - 3)
+        if 0 <= idx < len(self.display_lines):
+            return idx, self.display_lines[idx]
+        return None, None
+
     def handle_event(self, event):
         kind = event[0]
         if kind == "mouse":
             _, button, x, y, final = event
-            if button & 64:
-                if final == "M":
-                    if button & 3 == 0:
-                        self.scroll_by(-3)
-                    elif button & 3 == 1:
-                        self.scroll_by(3)
-                return
-            if final == "M" and (button & 32):
-                self.handle_hover(x, y)
-                return
-            if final == "M" and (button & 3) == 0:
-                self.handle_click(x, y)
+            self.handle_mouse(button, x, y, final)
             return
         if kind != "key":
             return
-        key = event[1]
+        self.handle_key(event[1])
+
+    def handle_key(self, key):
+        if self.prompt is not None:
+            if key in ("esc", "ctrl+c", "ctrl+d"):
+                self.prompt = None
+            elif key == "enter":
+                self.submit_prompt()
+            elif key == "backspace":
+                self.prompt["value"] = self.prompt["value"][:-1]
+            elif len(key) == 1 and key.isprintable():
+                self.prompt["value"] += key
+            return
+
+        if self.menu is not None:
+            if key == "esc":
+                self.menu = None
+                self.menu_rect = None
+                return
+            self.menu = None
+            self.menu_rect = None
+
         if key in ("q", "Q", "esc", "ctrl+c", "ctrl+d"):
             if self.pinned:
                 self.unpin_for_quit()
@@ -1562,33 +1850,430 @@ class Dashboard:
         elif key in ("p", "P"):
             self.toggle_pin()
 
+    def handle_mouse(self, button, x, y, final):
+        if self.prompt is not None:
+            return
+        if button & 64:
+            if final == "M":
+                if button & 3 == 0:
+                    self.scroll_by(-3)
+                elif button & 3 == 1:
+                    self.scroll_by(3)
+            return
+
+        if self.menu is not None:
+            if final == "M" and (button & 32) and (button & 3) == 3:
+                self.hover_menu(x, y)
+                return
+            if final == "M" and (button & 3) == 2:
+                self.open_context_menu(x, y)
+                return
+            if final == "M" and (button & 3) == 0:
+                item = self.menu_item_at(x, y)
+                if item is not None:
+                    self.execute_menu_item(item)
+                else:
+                    self.menu = None
+                    self.menu_rect = None
+                return
+            return
+
+        if final == "M" and (button & 32):
+            if (button & 3) == 0 and self.drag is not None:
+                self.update_drag_motion(x, y)
+            elif (button & 3) == 3:
+                self.handle_hover(x, y)
+            return
+        if final == "m":
+            if (button & 3) == 0 and self.drag is not None:
+                self.finish_press(x, y)
+            return
+        if final == "M":
+            if (button & 3) == 2:
+                self.open_context_menu(x, y)
+                return
+            if (button & 3) == 0:
+                self.start_press(x, y)
+
     def scroll_by(self, delta):
         self.scroll = max(0, self.scroll + delta)
         self.hover_key = None
         self.need_ensure_visible = False
 
     def handle_hover(self, x, y):
-        list_start_row = 3
-        idx = self.scroll + (y - list_start_row)
-        key = None
-        if 0 <= idx < len(self.display_lines):
-            line = self.display_lines[idx]
-            if line.get("type") == "agent":
-                key = line["agent"]["key"]
-        self.hover_key = key
+        idx, line = self.line_at_y(y)
+        self.hover_key = display_line_key(line) if line is not None else None
+
+    def start_press(self, x, y):
+        self.drag_target = None
+        idx, line = self.line_at_y(y)
+        payload = None
+        if line is not None:
+            kind = line.get("type")
+            if kind == "section" and self.group_by == "session" and line.get("session_id"):
+                payload = {
+                    "kind": "session",
+                    "session_id": line["session_id"],
+                    "label": line["title"],
+                    "line_idx": idx,
+                }
+            elif kind == "agent":
+                agent = line["agent"]
+                payload = {
+                    "kind": "tab",
+                    "session_id": agent.get("session_id"),
+                    "window_id": agent.get("window_id"),
+                    "label": agent.get("tab") or agent.get("window_label") or "tab",
+                    "line_idx": idx,
+                }
+            elif kind == "empty_window":
+                payload = {
+                    "kind": "tab",
+                    "session_id": line.get("session_id"),
+                    "window_id": line.get("window_id"),
+                    "label": line.get("tab") or "tab",
+                    "line_idx": idx,
+                }
+        self.drag = {
+            "payload": payload,
+            "start_x": x,
+            "start_y": y,
+            "active": False,
+            "target": None,
+        }
+
+    def update_drag_motion(self, x, y):
+        drag = self.drag
+        if not drag:
+            return
+        payload = drag.get("payload")
+        if not payload:
+            return
+        if y != drag["start_y"]:
+            drag["active"] = True
+        if not drag["active"]:
+            return
+        idx, line = self.line_at_y(y)
+        target = None
+        if line is not None:
+            kind = line.get("type")
+            if payload["kind"] == "session":
+                if (
+                    kind == "section"
+                    and line.get("session_id")
+                    and line["session_id"] != payload["session_id"]
+                ):
+                    target = {
+                        "kind": "session",
+                        "session_id": line["session_id"],
+                        "label": line["title"],
+                        "after": idx > payload["line_idx"],
+                    }
+            elif kind in ("agent", "empty_window"):
+                if kind == "agent":
+                    sid = line["agent"].get("session_id")
+                    wid = line["agent"].get("window_id")
+                    label = line["agent"].get("tab") or "tab"
+                else:
+                    sid = line.get("session_id")
+                    wid = line.get("window_id")
+                    label = line.get("tab") or "tab"
+                if sid == payload["session_id"] and wid and wid != payload["window_id"]:
+                    target = {
+                        "kind": "tab",
+                        "session_id": sid,
+                        "window_id": wid,
+                        "label": label,
+                        "after": idx > payload["line_idx"],
+                    }
+        drag["target"] = target
+        if target is None:
+            self.drag_target = None
+        else:
+            self.drag_target = {"target": target, "key": display_line_key(line)}
+
+    def finish_press(self, x, y):
+        drag = self.drag
+        self.drag = None
+        self.drag_target = None
+        if drag is None:
+            return
+        if drag.get("active"):
+            target = drag.get("target")
+            payload = drag.get("payload")
+            if not target or not payload:
+                return
+            if target["kind"] == "session":
+                self.move_session(payload["session_id"], target["session_id"], target["after"])
+            else:
+                self.move_window(
+                    payload["session_id"],
+                    payload["window_id"],
+                    target["window_id"],
+                    target["after"],
+                )
+            return
+        self.handle_click(x, y)
 
     def handle_click(self, x, y):
-        list_start_row = 3
-        idx = self.scroll + (y - list_start_row)
-        if idx < 0 or idx >= len(self.display_lines):
+        idx, line = self.line_at_y(y)
+        if line is None:
             return
-        line = self.display_lines[idx]
-        if line.get("type") != "agent":
+        kind = line.get("type")
+        if kind == "agent":
+            agent = line["agent"]
+            self.selected_key = agent["key"]
+            self.need_ensure_visible = False
+            self.open_selected()
+        elif kind == "empty_window":
+            if self.focus_pinned_in_window(line.get("session_id"), line.get("window_id")):
+                error = self.opener.select_window(line.get("session_id"), line.get("window_id"))
+            else:
+                error = self.opener.open_window(line.get("session_id"), line.get("window_id"))
+            if error:
+                self.set_message(error, "error", 7.0)
+            else:
+                self.set_message(
+                    "Opened %s in %s" % (line.get("tab"), line.get("session_label")),
+                    "info",
+                    2.0,
+                )
+
+    def open_context_menu(self, x, y):
+        idx, line = self.line_at_y(y)
+        kind = line.get("type") if line is not None else None
+        items = []
+        if kind == "section" and line.get("session_id"):
+            sid = line["session_id"]
+            slabel = line.get("session_label") or line.get("title") or "session"
+            items = [
+                {"label": "+ New tab…", "action": "new_tab", "session_id": sid, "session_label": slabel},
+                {"label": "✕ Close session", "action": "close_session", "session_id": sid, "session_label": slabel, "danger": True},
+            ]
+        elif kind == "agent":
+            agent = line["agent"]
+            sid = agent.get("session_id")
+            slabel = agent.get("session_label") or "session"
+            items = [
+                {"label": "+ New tab…", "action": "new_tab", "session_id": sid, "session_label": slabel},
+                {"label": "✕ Close tab", "action": "close_tab", "session_id": sid, "window_id": agent.get("window_id"), "danger": True},
+            ]
+        elif kind == "empty_window":
+            sid = line.get("session_id")
+            slabel = line.get("session_label") or "session"
+            items = [
+                {"label": "+ New tab…", "action": "new_tab", "session_id": sid, "session_label": slabel},
+                {"label": "✕ Close tab", "action": "close_tab", "session_id": sid, "window_id": line.get("window_id"), "danger": True},
+            ]
+        else:
+            items = [{"label": "+ New session…", "action": "new_session"}]
+        self.menu = {"x": x, "y": y, "items": items, "hover": None}
+        self.menu_rect = None
+        self.drag = None
+        self.drag_target = None
+
+    def menu_item_at(self, x, y):
+        if self.menu is None or self.menu_rect is None:
+            return None
+        rect = self.menu_rect
+        top = rect["top"]
+        left = rect["left"]
+        width = rect["width"]
+        height = rect["height"]
+        if not (top <= y < top + height and left <= x < left + width):
+            return None
+        item_index = y - (top + 1)
+        items = self.menu.get("items") or []
+        if 0 <= item_index < len(items):
+            return items[item_index]
+        return None
+
+    def hover_menu(self, x, y):
+        if self.menu is None or self.menu_rect is None:
             return
-        agent = line["agent"]
-        self.selected_key = agent["key"]
-        self.need_ensure_visible = False
-        self.open_selected()
+        item = self.menu_item_at(x, y)
+        items = self.menu.get("items") or []
+        self.menu["hover"] = items.index(item) if item in items else None
+
+    def execute_menu_item(self, item):
+        self.menu = None
+        self.menu_rect = None
+        action = item.get("action")
+        if action == "new_session":
+            self.open_prompt("new_session")
+        elif action == "new_tab":
+            self.open_prompt("new_tab", item.get("session_id"), item.get("session_label"))
+        elif action == "close_session":
+            error = self.close_session(item.get("session_id"))
+            if error:
+                self.set_message(error, "error", 7.0)
+            else:
+                self.set_message("Closed session", "info", 2.0)
+                self.refresh()
+        elif action == "close_tab":
+            error = self.close_window(item.get("session_id"), item.get("window_id"))
+            if error:
+                self.set_message(error, "error", 7.0)
+            else:
+                self.set_message("Closed tab", "info", 2.0)
+                self.refresh()
+
+    def open_prompt(self, kind, session_id=None, session_label=None):
+        if kind == "new_session":
+            title = "New session name"
+            placeholder = random_name("session")
+        else:
+            title = "New tab name"
+            placeholder = random_name("tab")
+        self.prompt = {
+            "kind": kind,
+            "title": title,
+            "placeholder": placeholder,
+            "value": "",
+            "session_id": session_id,
+            "session_label": session_label,
+        }
+        self.menu = None
+        self.menu_rect = None
+        self.drag = None
+        self.drag_target = None
+
+    def submit_prompt(self):
+        prompt = self.prompt
+        if prompt is None:
+            return
+        name = (prompt.get("value") or "").strip() or prompt["placeholder"]
+        self.prompt = None
+        if prompt["kind"] == "new_session":
+            error = self.create_session(name)
+            ok_message = "Created session %s" % name
+        elif prompt["kind"] == "new_tab":
+            error = self.create_tab(prompt.get("session_id"), name)
+            ok_message = "Created tab %s" % name
+        else:
+            error = None
+            ok_message = "Created"
+        if error:
+            self.set_message(error, "error", 7.0)
+        else:
+            self.set_message(ok_message, "info", 2.5)
+            self.refresh()
+
+    def create_session(self, name):
+        rex = RexClient(self.rex_path)
+        proc = rex.run(
+            ["new", name, "-c", os.getcwd(), "--window", "Terminal", "--json"],
+            timeout=8.0,
+        )
+        if proc is None:
+            return "rex new failed"
+        if proc.returncode != 0:
+            return clean_error(proc.stderr or proc.stdout)
+        return None
+
+    def create_tab(self, session_id, name):
+        if not session_id:
+            return "missing session"
+        rex = RexClient(self.rex_path)
+        proc = rex.run(
+            [
+                "window",
+                "new",
+                name,
+                "-s",
+                session_id,
+                "--focus=false",
+                "-c",
+                os.getcwd(),
+                "--json",
+            ],
+            timeout=8.0,
+        )
+        if proc is None:
+            return "rex window new failed"
+        if proc.returncode != 0:
+            return clean_error(proc.stderr or proc.stdout)
+        return None
+
+    def close_session(self, session_id):
+        if not session_id:
+            return "missing session"
+        proc = RexClient(self.rex_path).run(["session", "kill", session_id], timeout=5.0)
+        if proc is None:
+            return "rex session kill failed"
+        if proc.returncode != 0:
+            return clean_error(proc.stderr or proc.stdout)
+        return None
+
+    def close_window(self, session_id, window_id):
+        if not session_id or not window_id:
+            return "missing window"
+        proc = RexClient(self.rex_path).run(
+            ["window", "close", window_id, "-s", session_id], timeout=5.0
+        )
+        if proc is None:
+            return "rex window close failed"
+        if proc.returncode != 0:
+            return clean_error(proc.stderr or proc.stdout)
+        return None
+
+    def move_session(self, session_id, target_session_id, after):
+        rex = RexClient(self.rex_path)
+        sessions, err = rex.list_sessions()
+        if err is not None:
+            self.set_message(err, "error", 5.0)
+            return
+        ids = [s.get("session_id") for s in sessions if s.get("session_id")]
+        if session_id not in ids or target_session_id not in ids or session_id == target_session_id:
+            return
+        before = None
+        if after:
+            target_index = ids.index(target_session_id)
+            for other in ids[target_index + 1 :]:
+                if other != session_id:
+                    before = other
+                    break
+        else:
+            before = target_session_id
+        args = {"session_id": session_id}
+        if before:
+            args["before_session_id"] = before
+        data, err = rex.call(None, "session.move", args)
+        if err is not None:
+            self.set_message(err, "error", 5.0)
+        else:
+            self.set_message("Moved session", "info", 2.0)
+            self.refresh()
+
+    def move_window(self, session_id, window_id, target_window_id, after):
+        rex = RexClient(self.rex_path)
+        view, err = rex.session_view(session_id)
+        if view is None:
+            self.set_message(err or "session view failed", "error", 5.0)
+            return
+        ids = [
+            w.get("window_id") for w in view.get("windows") or [] if w.get("window_id")
+        ]
+        if window_id not in ids or target_window_id not in ids or window_id == target_window_id:
+            return
+        before = None
+        if after:
+            target_index = ids.index(target_window_id)
+            for other in ids[target_index + 1 :]:
+                if other != window_id:
+                    before = other
+                    break
+        else:
+            before = target_window_id
+        args = {"session_id": session_id, "window_id": window_id}
+        if before:
+            args["before_window_id"] = before
+        data, err = rex.call(None, "session.move_window", args)
+        if err is not None:
+            self.set_message(err, "error", 5.0)
+        else:
+            self.set_message("Moved tab", "info", 2.0)
+            self.refresh()
 
     def list_height(self, rows):
         if rows >= 8:
@@ -1648,14 +2333,14 @@ class Dashboard:
                 return render_parts(parts, cols)
         return render_parts(parts, cols)
 
-    def render_row(self, agent, selected, cols, frame, hovered=False):
+    def render_row(self, agent, selected, cols, frame, hovered=False, drop=False):
         status_info = STATUS.get(agent["state"], STATUS["unknown"])
         status_color = status_info["color"]
         agent_color = agent["agent_color"]
         icon = status_icon(agent, frame)
         if selected:
             marker_style, marker = "bold cyan", "▌"
-        elif hovered:
+        elif hovered or drop:
             marker_style, marker = "bold cyan", "▸"
         else:
             marker_style, marker = "dim", " "
@@ -1697,16 +2382,31 @@ class Dashboard:
         parts.append(("bold white" if selected else "white", tab_fit))
         if show_session:
             parts.append(("dim", session_part))
-        base_style = HOVER_BG if hovered and not selected else ""
-        rendered = render_parts(parts, cols, base_style=base_style)
-        if base_style:
-            used = parts_width(parts, cols)
-            if used < cols:
-                rendered += base_style + (" " * (cols - used)) + RESET
-        return rendered
+        if drop and not selected:
+            base_style = DROP_BG
+        elif hovered and not selected:
+            base_style = HOVER_BG
+        else:
+            base_style = ""
+        return render_padded(parts, cols, base_style=base_style)
 
     def render_detail(self, cols, frame):
         now = time.monotonic()
+        if self.drag and self.drag.get("active") and self.drag.get("payload"):
+            payload = self.drag["payload"]
+            target = self.drag.get("target")
+            if payload.get("kind") == "session":
+                text = "Dragging session %s" % sanitize(payload.get("label") or "")
+            else:
+                text = "Dragging tab %s" % sanitize(payload.get("label") or "")
+            if target:
+                text += " %s %s" % (
+                    "after" if target.get("after") else "before",
+                    sanitize(target.get("label") or ""),
+                )
+            else:
+                text += " — drop on a destination"
+            return render_parts([("cyan", " " + text)], cols)
         if self.action_message and now < self.action_message_until:
             text, kind = self.action_message
             color = "red" if kind == "error" else "green"
@@ -1736,7 +2436,9 @@ class Dashboard:
 
     def render_help(self, cols):
         pin_hint = "p unpin" if self.pinned else "p pin"
-        if cols >= 64:
+        if cols >= 78:
+            text = " ↑↓/jk select  ⏎ open  click open  right-click menu  drag reorder  %s  r  q quit" % pin_hint
+        elif cols >= 64:
             text = " ↑↓/jk select  ⏎ open  click open  %s  r refresh  q quit" % pin_hint
         elif cols >= 50:
             text = " ↑↓/jk select  ⏎ open  %s  r refresh  q quit" % pin_hint
@@ -1750,6 +2452,8 @@ class Dashboard:
         # Keep one empty cell on the right: a full-width row leaves the cursor
         # in the pending-wrap cell, where the trailing EL would erase its last
         # character.
+        self.cols = cols
+        self.rows = rows
         width = max(1, cols - 1)
         height = self.list_height(rows)
         self.last_height = height
@@ -1757,21 +2461,24 @@ class Dashboard:
         max_scroll = max(0, len(self.display_lines) - height)
         self.scroll = max(0, min(max_scroll, self.scroll))
         visible = self.display_lines[self.scroll : self.scroll + height]
+        drop_key = self.drag_target.get("key") if self.drag_target else None
         display = []
         for line in visible:
             kind = line["type"]
+            key = display_line_key(line)
+            hovered = key is not None and key == self.hover_key
+            drop = key is not None and key == drop_key
             if kind == "section":
                 color = line.get("color") or "cyan"
                 title = line["title"]
-                display.append(
-                    render_parts(
-                        [
-                            ("bold " + color, " " + title),
-                            ("dim", "  %d" % line["count"]),
-                        ],
-                        width,
-                    )
-                )
+                parts = [
+                    ("bold " + color, " " + title),
+                    ("dim", "  %d" % line["count"]),
+                ]
+                if line.get("window_count"):
+                    parts.append(("dim", "  %d tab%s" % (line["window_count"], "" if line["window_count"] == 1 else "s")))
+                base_style = DROP_BG if drop else (HOVER_BG if hovered else "")
+                display.append(render_padded(parts, width, base_style=base_style))
             elif kind == "machine":
                 display.append(
                     render_parts(
@@ -1785,8 +2492,33 @@ class Dashboard:
             elif kind == "agent":
                 agent = line["agent"]
                 selected = agent["key"] == self.selected_key
-                hovered = agent["key"] == self.hover_key
-                display.append(self.render_row(agent, selected, width, frame, hovered))
+                display.append(
+                    self.render_row(
+                        agent,
+                        selected,
+                        width,
+                        frame,
+                        hovered=hovered,
+                        drop=drop,
+                    )
+                )
+            elif kind == "empty_window":
+                tab = line.get("tab") or line.get("window_label") or "tab"
+                session_part = "  (%s)" % line.get("session_label", "")
+                if width < 38:
+                    session_part = ""
+                label_width = max(1, width - 5 - text_width(session_part))
+                tab_fit = fit_text(tab, label_width)
+                marker = "▸ " if (hovered or drop) else "  "
+                parts = [
+                    ("dim", marker),
+                    ("dim", "○ "),
+                    ("white" if drop else "dim", tab_fit),
+                ]
+                if session_part:
+                    parts.append(("dim", session_part))
+                base_style = DROP_BG if drop else (HOVER_BG if hovered else "")
+                display.append(render_padded(parts, width, base_style=base_style))
             else:
                 display.append("")
         if not display and not self.refresh_error:
@@ -1811,6 +2543,70 @@ class Dashboard:
             lines = lines[:rows]
         while len(lines) < rows:
             lines.append("")
+
+        if self.prompt is not None and len(lines) >= 2:
+            prompt = self.prompt
+            value = prompt.get("value") or ""
+            shown = value if value else prompt["placeholder"]
+            shown_style = "white" if value else "dim"
+            lines[-2] = render_parts(
+                [
+                    ("bold cyan", " " + prompt["title"] + ": "),
+                    (shown_style, shown),
+                    ("bold cyan", "▌"),
+                ],
+                width,
+            )
+            lines[-1] = render_parts(
+                [("dim", " Enter create  Esc cancel  Backspace delete")],
+                width,
+            )
+
+        if self.menu is not None:
+            items = self.menu.get("items") or []
+            longest = max((text_width(item["label"]) for item in items), default=8)
+            box_width = min(max(18, longest + 4), max(10, width - 2))
+            box_height = len(items) + 2
+            left = max(1, min(self.menu["x"], max(1, cols - box_width - 1)))
+            top = max(1, min(self.menu["y"], max(1, rows - box_height)))
+            box = [
+                render_parts(
+                    [("dim", "╭" + ("─" * (box_width - 2)) + "╮")],
+                    box_width,
+                )
+            ]
+            for index, item in enumerate(items):
+                label = fit_text(item["label"], max(1, box_width - 4))
+                pad = " " * max(0, box_width - 4 - text_width(label))
+                selected = self.menu.get("hover") == index
+                base_style = HOVER_BG if selected else ""
+                if item.get("danger"):
+                    color = "red"
+                elif selected:
+                    color = "bold white"
+                else:
+                    color = "white"
+                parts = [
+                    ("dim", "│ "),
+                    (color, label + pad),
+                    ("dim", " │"),
+                ]
+                box.append(render_parts(parts, box_width, base_style=base_style))
+            box.append(render_parts([("dim", "╰" + ("─" * (box_width - 2)) + "╯")], box_width))
+            for index, menu_line in enumerate(box):
+                row_index = (top - 1) + index
+                if 0 <= row_index < len(lines):
+                    left_pad = " " * (left - 1)
+                    right_pad = " " * max(0, width - (left - 1) - box_width)
+                    lines[row_index] = left_pad + menu_line + right_pad
+            self.menu_rect = {
+                "top": top,
+                "left": left,
+                "width": box_width,
+                "height": box_height,
+            }
+        else:
+            self.menu_rect = None
         return lines
 
     def run_once(self):

@@ -57,11 +57,22 @@ for _, session in ipairs(all.sessions or {}) do
   if view ~= nil then
     record.active_window_id = view.active_window_id
     for window_index, window in ipairs(view.windows or {}) do
+      local anchor_id = nil
+      for _, layer in ipairs(window.layers or {}) do
+        if layer.kind == "tiled" then
+          local layout = layer.layout or {}
+          anchor_id = layout.split_id or layout.block_id
+          if anchor_id ~= nil then
+            break
+          end
+        end
+      end
       local win = {
         window_id = window.window_id,
         label = window.label,
         index = window_index,
         focused_block_id = window.focused_block_id,
+        anchor_id = anchor_id,
         blocks = {},
       }
       for _, layer in ipairs(window.layers or {}) do
