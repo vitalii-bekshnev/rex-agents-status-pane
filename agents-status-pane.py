@@ -7,6 +7,7 @@ Background data comes from lua/collect.lua, run through `rex do`.
 import argparse
 import json
 import os
+import plistlib
 import random
 import re
 import select
@@ -502,6 +503,139 @@ def write_pin_state(state, path=None):
     except OSError:
         pass
     os.replace(tmp, path)
+
+
+def seen_state_path():
+    override = os.environ.get("REX_AGENTS_STATUS_SEEN_STATE")
+    if override:
+        return override
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "state"
+    )
+    return os.path.join(base, "rex-agents-status-pane", "seen.json")
+
+
+def app_state_path():
+    return os.environ.get("REX_AGENTS_APP_PLIST") or os.path.join(
+        os.path.expanduser("~"), "Library", "Preferences", "com.superlogical.rex.plist"
+    )
+
+
+def active_app_session_id():
+    try:
+        with open(app_state_path(), "rb") as fh:
+            prefs = plistlib.load(fh)
+    except Exception:
+        return None
+    value = prefs.get("Workspace.lastFocusedSession")
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", "replace")
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except Exception:
+            return None
+    if isinstance(value, dict):
+        session_id = value.get("sessionID")
+        if isinstance(session_id, str) and session_id:
+            return session_id
+    return None
+
+
+def read_seen_state(path=None):
+    path = path or seen_state_path()
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return {}
+    seen = data.get("seen") if isinstance(data, dict) else None
+    return seen if isinstance(seen, dict) else {}
+
+
+def update_seen_state(updates, path=None):
+    if not updates:
+        return
+    path = path or seen_state_path()
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    lock_path = path + ".lock"
+    lock_fh = None
+    try:
+        lock_fh = open(lock_path, "a+", encoding="utf-8")
+        if fcntl is not None:
+            try:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            except OSError:
+                pass
+        seen = read_seen_state(path)
+        changed = False
+        for key, stamp in updates.items():
+            if seen.get(key) != stamp:
+                seen[key] = stamp
+                changed = True
+        if not changed:
+            return
+        if len(seen) > 500:
+            seen = dict(list(seen.items())[-400:])
+        tmp = "%s.%d.tmp" % (path, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"seen": seen}, fh, indent=2)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except Exception:
+        pass
+    finally:
+        if lock_fh is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            lock_fh.close()
+
+
+def apply_seen_state(agents, seen):
+    for agent in agents:
+        if agent.get("state") != "done":
+            continue
+        stamp = str(agent.get("updated_at") or "")
+        if seen.get(agent.get("key")) != stamp:
+            continue
+        agent["raw_state"] = "done"
+        agent["read"] = True
+        info = STATUS["idle"]
+        agent["state"] = "idle"
+        agent["section"] = info["section"]
+        agent["status_label"] = info["label"]
+        agent["status_color"] = info["color"]
+
+
+def mark_viewed_agents_seen(raw, agents, path=None, app_session_id=None):
+    app_session = app_session_id or active_app_session_id()
+    if not app_session:
+        return
+    viewed_window = None
+    for session in raw.get("sessions") or []:
+        if session.get("session_id") == app_session:
+            viewed_window = session.get("active_window_id")
+            break
+    if not viewed_window:
+        return
+    updates = {}
+    for agent in agents:
+        if agent.get("state") != "done":
+            continue
+        if agent.get("session_id") != app_session:
+            continue
+        if agent.get("window_id") != viewed_window:
+            continue
+        updates[agent["key"]] = str(agent.get("updated_at") or "")
+    if updates:
+        update_seen_state(updates, path)
 
 
 def snapshot_cache_path():
@@ -1858,6 +1992,7 @@ class Dashboard:
         self.pane_label = args.pane_label or DEFAULT_PANE_LABEL
         self.pinned_label = self.pane_label + PINNED_LABEL_SUFFIX
         self.pin_path = pin_state_path()
+        self.seen_path = seen_state_path()
         self.cache_path = snapshot_cache_path()
         self.pinned = bool(read_pin_state(self.pin_path).get("pinned"))
         self.focused = True
@@ -2031,6 +2166,12 @@ class Dashboard:
                 max_age=max(0.2, self.interval * 0.85),
             )
             agents = normalize(raw, self.host_labels)
+            if not self.args.once:
+                try:
+                    mark_viewed_agents_seen(raw, agents, self.seen_path)
+                except Exception:
+                    pass
+            apply_seen_state(agents, read_seen_state(self.seen_path))
             self.sessions = normalize_sessions(raw, self.host_labels, agents)
             self.refresh_error = None
             self.last_fetch = time.monotonic()

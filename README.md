@@ -34,7 +34,9 @@ the dashboard retries.
   `cod-twitter` in Nerd Fonts 3.5+), omp (outlined pi, `md-pi`), Codex
   (`cod-openai`), pi (`fae-pi`). Nerd Fonts 3.5 or newer is recommended.
 - Status icons: `!` blocked, `✗` error, spinner working, `●` running, `✓` done,
-  `○` idle, `?` unknown.
+  `○` idle, `?` unknown. A done agent keeps the green `✓` until you open its
+  window/tab; once viewed, it is treated as read and shown with the gray idle
+  `○` until the agent reports a newer done result.
 - Sections by session by default, in Rex tab order. When agents run on more than one machine, each session
   is also grouped by machine. Use `group_by = "status"` for status sections or
   `group_by = "machine"` for machine sections.
@@ -123,7 +125,8 @@ pointer to the agent in their own tab whenever that tab gains focus. Press
 <kbd>p</kbd> again (or quit the pinned pane) to unpin and remove the copies.
 
 The pin state lives in `~/.local/state/rex-agents-status-pane/pin.json` (or
-`$XDG_STATE_HOME/rex-agents-status-pane/pin.json`). Pinned panes use the block
+`$XDG_STATE_HOME/rex-agents-status-pane/pin.json`). Read acknowledgements for
+done agents live in `seen.json` in the same directory. Pinned panes use the block
 label `<label>:pinned`; the `agents_status_pane_toggle` action leaves an already
 pinned pane in place.
 
