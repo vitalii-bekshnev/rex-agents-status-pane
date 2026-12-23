@@ -1056,7 +1056,24 @@ def sync_pinned_view(
         mem_key = (session_id, window_id)
         if focus and focus in non_pinned:
             focus_memory[mem_key] = focus
-        ensure_pinned_in_window(rex, session_id, window, launch)
+        created_pinned_id, created = ensure_pinned_in_window(
+            rex, session_id, window, launch
+        )
+        if created and created_pinned_id:
+            # A freshly created window may still be settling its layout, so a
+            # new split can come up at Rex's default ratio. Normalize it before
+            # the new pane reports that transient size as the canonical ratio.
+            blocks = blocks + [{"block_id": created_pinned_id, "label": pinned_label}]
+            if non_pinned:
+                resize_pinned_in_window(
+                    rex,
+                    session_id,
+                    window,
+                    blocks,
+                    pinned_label,
+                    launch,
+                    target_ratio,
+                )
 
         pinned_block = next(
             (block for block in blocks if block_is_pinned(block, pinned_label)),
@@ -2024,6 +2041,7 @@ class Dashboard:
         self.action_message_until = 0.0
         self.last_fetch = 0.0
         self.last_height = 1
+        self.started_monotonic = time.monotonic()
         self.running = True
         self.parser = InputParser()
         if self.current_block_id:
@@ -2128,6 +2146,10 @@ class Dashboard:
         self.set_message("Pinned across all sessions", "info", 2.5)
 
     def sync_ratio_from_pane(self):
+        if time.monotonic() - self.started_monotonic < 2.0:
+            # Ignore initial layout settling when a new tab creates this pane;
+            # the pin manager normalizes the pane to the saved ratio.
+            return
         if (
             not self.pinned
             or not self.current_session_id
